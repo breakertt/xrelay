@@ -1,0 +1,344 @@
+//! A repair never changes the primary route or waits for a new Select.
+use crate::{
+    net::Counters,
+    protocol::{Codec, Receipt, RepairPath, ACK_TAGS},
+};
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+const BATCH: Duration = Duration::from_millis(8);
+
+#[derive(Default)]
+struct Budget {
+    since: Option<Instant>,
+    used: usize,
+}
+
+impl Budget {
+    fn take(&mut self, now: Instant, limit: usize) -> bool {
+        if self.since.is_none_or(|t| now.duration_since(t) >= SECOND) {
+            self.since = Some(now);
+            self.used = 0;
+        }
+        if self.used >= limit {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
+/// Per binding. Neither sending nor receiving a receipt changes the probe
+/// sequence, authorization lifetime, verified MTU or liveness.
+#[derive(Default)]
+pub struct Receipts {
+    pub path: Option<RepairPath>,
+    due: Option<Instant>,
+    tags: Vec<u64>,
+    sent: u64,
+    seen: u64,
+    bitmap: u64,
+    budget: Budget,
+}
+
+impl Receipts {
+    pub fn observe(&mut self, hash: u64, now: Instant) {
+        if self.path.is_some() && self.tags.len() < ACK_TAGS && self.budget.take(now, 32) {
+            self.tags.push(hash);
+            self.due.get_or_insert(now + BATCH);
+        }
+    }
+
+    fn flush(&mut self, token: [u8; 16], now: Instant) -> Option<Receipt> {
+        if self.due.is_none_or(|due| now < due) {
+            return None;
+        }
+        self.due = None;
+        self.sent += 1;
+        Some(Receipt {
+            token,
+            seq: self.sent,
+            tags: std::mem::take(&mut self.tags),
+        })
+    }
+
+    pub fn send_due(
+        &mut self,
+        token: [u8; 16],
+        now: Instant,
+        codec: &Codec,
+        server: bool,
+        stats: &mut Counters,
+        send: impl FnOnce(&[u8]) -> std::io::Result<usize>,
+    ) -> anyhow::Result<()> {
+        if let Some(ack) = self.flush(token, now) {
+            match send(&codec.receipt(&ack, server)?) {
+                Ok(n) => {
+                    stats.control_out += 1;
+                    stats.receipt_bytes += n as u64;
+                }
+                Err(_) => stats.errors += 1,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn accept(&mut self, token: [u8; 16], ack: &Receipt) -> bool {
+        if self.path.is_none() || ack.token != token || ack.seq == 0 {
+            return false;
+        }
+        // Receipts cover disjoint batches. Accept each of the last 64 once,
+        // even when a newer batch overtakes a previous one.
+        if ack.seq > self.seen {
+            self.bitmap = self
+                .bitmap
+                .checked_shl((ack.seq - self.seen).min(64) as u32)
+                .unwrap_or(0);
+            self.seen = ack.seq;
+        }
+        let offset = self.seen - ack.seq;
+        if offset >= 64 || self.bitmap & (1 << offset) != 0 {
+            return false;
+        }
+        self.bitmap |= 1 << offset;
+        true
+    }
+}
+
+struct Pending {
+    data: Vec<u8>,
+    due: Instant,
+    expires: Instant,
+    groups: u8,
+    // A receipt must match a transmission on the binding that returned it.
+    original: (u64, u64),
+    backup: Option<(u64, u64)>,
+}
+
+/// One queue per direction per session. Protect short bursts, not bulk
+/// transfers. At most 16 originals/s, 16 outstanding, two copies each.
+#[derive(Default)]
+pub struct Hedge {
+    pending: Vec<Pending>,
+    budget: Budget,
+}
+
+#[derive(Clone, Copy)]
+pub struct Path {
+    pub id: u64,
+    pub plan: RepairPath,
+    pub ceiling: usize,
+}
+
+impl Hedge {
+    pub fn track(&mut self, path: Path, hash: u64, bytes: &[u8], now: Instant, initial: bool) {
+        if self.pending.len() >= 16 || !self.budget.take(now, 16) {
+            return;
+        }
+        self.pending.push(Pending {
+            data: bytes.to_vec(),
+            due: if initial { now } else { now + path.plan.wait() },
+            expires: now + Duration::from_millis(1400),
+            groups: 1 << path.plan.group,
+            original: (path.id, hash),
+            backup: None,
+        });
+    }
+
+    pub fn confirm(&mut self, lane: u64, ack: &Receipt, stats: &mut Counters) {
+        let before = self.pending.len();
+        let matches = |(id, h)| id == lane && ack.tags.contains(&h);
+        self.pending
+            .retain(|p| !matches(p.original) && !p.backup.is_some_and(matches));
+        stats.confirmed += (before - self.pending.len()) as u64;
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        self.pending
+            .iter()
+            .any(|p| now >= p.due || now >= p.expires)
+    }
+
+    pub fn repair(
+        &mut self,
+        now: Instant,
+        paths: &[Path],
+        stats: &mut Counters,
+        mut send: impl FnMut(u64, &[u8]) -> Option<u64>,
+    ) {
+        self.pending.retain_mut(|p| {
+            if now >= p.expires {
+                return false;
+            }
+            if now < p.due {
+                return true;
+            }
+            let Some(path) = paths
+                .iter()
+                .filter(|l| p.groups & (1 << l.plan.group) == 0 && p.data.len() <= l.ceiling)
+                .min_by_key(|l| (l.plan.cost, l.id))
+            else {
+                return false;
+            };
+            p.groups |= 1 << path.plan.group;
+            if let Some(hash) = send(path.id, &p.data) {
+                stats.repairs += 1;
+                stats.repair_bytes += p.data.len() as u64;
+                stats.data_out += 1;
+                stats.bytes_out += p.data.len() as u64;
+                p.backup = Some((path.id, hash));
+            } else {
+                stats.errors += 1;
+            }
+            p.due = now + path.plan.wait();
+            p.groups.count_ones() < 3
+        });
+    }
+}
+
+impl RepairPath {
+    fn wait(self) -> Duration {
+        Duration::from_millis(self.wait_ms.clamp(60, 650).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{delivery::tag, protocol::Decoded};
+
+    fn path(id: u8, group: u8) -> Path {
+        Path {
+            id: id.into(),
+            plan: RepairPath {
+                group,
+                wait_ms: 200,
+                cost: id.into(),
+            },
+            ceiling: 1400,
+        }
+    }
+
+    #[test]
+    fn reordered_receipts_cancel_both_packets_but_replays_do_not() {
+        let now = Instant::now();
+        let p = path(1, 0);
+        let mut rx = Receipts {
+            path: Some(p.plan),
+            ..Default::default()
+        };
+        let mut h = Hedge::default();
+        let mut stats = Counters::default();
+        for i in [1, 2] {
+            h.track(p, tag(&[1; 16], &[i]), &[i], now, false);
+        }
+        for (seq, fresh) in [
+            (2, true),
+            (1, true),
+            (2, false),
+            (1, false),
+            (66, true),
+            (2, false),
+            (0, false),
+        ] {
+            let ack = Receipt {
+                token: [1; 16],
+                seq,
+                tags: vec![tag(&[1; 16], &[seq as u8])],
+            };
+            let accepted = rx.accept([1; 16], &ack);
+            assert_eq!(accepted, fresh);
+            if accepted {
+                h.confirm(p.id, &ack, &mut stats);
+            }
+        }
+        assert_eq!(stats.confirmed, 2);
+        assert!(!h.due(now + SECOND));
+    }
+
+    #[test]
+    fn authenticated_batch_cancels_only_matching_transmissions() {
+        let now = Instant::now();
+        let first = path(1, 0);
+        let mut h = Hedge::default();
+        let mut stats = Counters::default();
+        let mut rx = Receipts {
+            path: Some(first.plan),
+            ..Default::default()
+        };
+        for i in 0..3 {
+            let hash = tag(&[1; 16], &[i]);
+            h.track(first, hash, &[i], now, false);
+            if i != 1 {
+                rx.observe(hash, now);
+            }
+        }
+        assert!(rx.flush([1; 16], now).is_none());
+        let ack = rx.flush([1; 16], now + BATCH).unwrap();
+        let codec = Codec::new(&[2; 32]);
+        let wire = codec.receipt(&ack, true).unwrap();
+        assert_eq!(wire.len(), 84);
+        assert_eq!(codec.decode(&wire, false), Decoded::Unauthenticated);
+        let Decoded::Receipt(r) = codec.decode(&wire, true) else {
+            panic!()
+        };
+        assert!(!rx.accept([0; 16], &r));
+        assert!(rx.accept([1; 16], &r));
+        assert!(!rx.accept([1; 16], &r));
+        h.confirm(2, &r, &mut stats);
+        assert_eq!(stats.confirmed, 0);
+        h.confirm(1, &r, &mut stats);
+        assert_eq!(stats.confirmed, 2);
+        assert!(!h.due(now + Duration::from_millis(199)));
+        h.repair(
+            now + Duration::from_millis(200),
+            &[path(2, 1)],
+            &mut stats,
+            |id, data| {
+                assert_eq!((id, data), (2, &[1u8][..]));
+                Some(tag(&[2; 16], data))
+            },
+        );
+        assert_eq!(stats.repairs, 1);
+        h.confirm(
+            2,
+            &Receipt {
+                seq: 1,
+                token: [2; 16],
+                tags: vec![tag(&[2; 16], &[1])],
+            },
+            &mut stats,
+        );
+        assert!(!h.due(now + SECOND));
+    }
+
+    #[test]
+    fn initial_uses_distinct_fitting_groups_and_expires_before_dedup() {
+        let now = Instant::now();
+        let mut h = Hedge::default();
+        let mut stats = Counters::default();
+        let mut sent = vec![];
+        let mut small = path(3, 1);
+        small.ceiling = 1232;
+        let paths = [path(2, 0), small, path(4, 2), path(5, 3), path(6, 4)];
+        h.track(path(1, 0), 0, &[0; 1280], now, true);
+        for ms in [0, 100, 200, 400] {
+            h.repair(
+                now + Duration::from_millis(ms),
+                &paths,
+                &mut stats,
+                |id, _| {
+                    sent.push((ms, id));
+                    Some(0)
+                },
+            );
+        }
+        assert_eq!(sent, [(0, 4), (200, 5)]);
+        for i in 0..64 {
+            h.track(path(1, 0), i.into(), &[i], now, false);
+        }
+        assert_eq!(h.pending.len(), 15);
+        h.repair(now + SECOND * 2, &paths, &mut stats, |_, _| panic!());
+        assert!(h.pending.is_empty());
+    }
+}

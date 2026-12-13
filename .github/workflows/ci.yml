@@ -1,0 +1,108 @@
+name: CI and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Check Rust and the BPF map ABI
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --bins --example relay_fixture
+      - name: Check the QUIC probe
+        working-directory: tests/quic
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 go build -o quic-probe .
+      - name: Check deployment, path selection and QUIC failover
+        run: |
+          python3 tests/deployment.py
+          python3 tests/quota_check.py
+          python3 tests/integration.py -v
+          XRELAY_QUIC="$PWD/tests/quic/quic-probe" python3 -u tests/grouped.py -v
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build static binaries, the XDP object and Debian packages
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          version="0.0.0+git.${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          bash scripts/release.sh "$version" dist
+      - name: Check package installation and service lifecycle
+        run: bash scripts/test-package.sh dist/xrelay_*_amd64.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xrelay-release
+          path: |
+            dist/xrelay_*
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  xdp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Install network tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang linux-tools-generic ethtool tcpdump iproute2
+          # Ubuntu's bpftool wrapper expects an exact match for the running kernel.
+          tool=$(find /usr/lib/linux-tools* -type f -name bpftool | sort -V | tail -1)
+          sudo install -m 0755 "$tool" /usr/local/sbin/bpftool
+          sudo bpftool version
+      - name: Check XDP forwarding in private network namespaces
+        run: bash scripts/test-xdp.sh
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build, xdp]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xrelay-release
+          path: dist
+      - name: Publish GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" xrelay_* SHA256SUMS --verify-tag --title "xrelay $GITHUB_REF_NAME" --generate-notes

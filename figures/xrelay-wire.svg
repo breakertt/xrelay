@@ -1,0 +1,342 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 602" role="img" aria-labelledby="t d"><title id="t">N + M relay groups: two active, one warm</title><desc id="d">In this example A and B rotate numbered datagrams while C exchanges probes. A fails; after the schedule acknowledgment, B and C share the data. The landing keeps its upstream socket. Packet labels illustrate send order and add no bytes on the wire.</desc>
+<style>
+svg{--bg:#f6f7fb;--panel:#fff;--ink:#162039;--mut:#4c5b76;--line:#a4afc2;--ctl:#6052b7;--data:#087d6a;--fail:#b33e29;--wash:#e9edf8}
+@media(prefers-color-scheme:dark){svg{--bg:#111827;--panel:#1d2940;--ink:#f0f3ff;--mut:#bbc7dd;--line:#647490;--ctl:#b7a5ff;--data:#64dbc4;--fail:#ff9c82;--wash:#28364e}}
+text{font-family:system-ui,sans-serif;fill:var(--ink)}.mono,.eyebrow,.state,.bytes{font-family:ui-monospace,monospace}
+.title{font-size:30px;font-weight:700}.head{font-size:22px;font-weight:650}.small{font-size:18px}.mono,.bytes{font-size:17px}.bytes{fill:var(--data);font-weight:700}
+.eyebrow,.state{font-size:14px;letter-spacing:.07em;fill:var(--mut)}.state{font-weight:700;letter-spacing:0}
+.card{fill:var(--panel);stroke:var(--line)}.wash{fill:var(--wash)}.wire,.lit{fill:none;stroke:var(--line);stroke-width:3}.wire{stroke-dasharray:5 5}.lit{stroke:var(--data);stroke-width:4}
+.scene{opacity:0;animation:show 36s steps(1,end) infinite}.dot{offset-rotate:0deg;opacity:0}.ctrl{fill:var(--panel);stroke:var(--ctl);stroke-width:3}.payload{fill:var(--data)}.bad{fill:var(--fail)}
+@keyframes show{0%{opacity:1}16.666667%,100%{opacity:0}}
+@media(prefers-reduced-motion:reduce){.scene,.dot{animation:none!important}.scene:last-of-type{opacity:1}}
+@keyframes f0_0{0%,0.00000%{opacity:0;offset-distance:0%}0.00000%{opacity:1;offset-distance:0%}3.33333%{opacity:1;offset-distance:100%}3.33433%,100%{opacity:0;offset-distance:100%}}
+@keyframes f0_1{0%,3.99900%{opacity:0;offset-distance:0%}4.00000%{opacity:1;offset-distance:0%}7.50000%{opacity:1;offset-distance:100%}7.50100%,100%{opacity:0;offset-distance:100%}}
+@keyframes f0_2{0%,8.16567%{opacity:0;offset-distance:0%}8.16667%{opacity:1;offset-distance:0%}11.50000%{opacity:1;offset-distance:100%}11.50100%,100%{opacity:0;offset-distance:100%}}
+@keyframes f0_3{0%,12.16567%{opacity:0;offset-distance:0%}12.16667%{opacity:1;offset-distance:0%}15.66667%{opacity:1;offset-distance:100%}15.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f1_0{0%,16.66567%{opacity:0;offset-distance:0%}16.66667%{opacity:1;offset-distance:0%}20.00000%{opacity:1;offset-distance:100%}20.00100%,100%{opacity:0;offset-distance:100%}}
+@keyframes f1_1{0%,20.66567%{opacity:0;offset-distance:0%}20.66667%{opacity:1;offset-distance:0%}24.16667%{opacity:1;offset-distance:100%}24.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f1_2{0%,24.83233%{opacity:0;offset-distance:0%}24.83333%{opacity:1;offset-distance:0%}28.16667%{opacity:1;offset-distance:100%}28.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f1_3{0%,28.83233%{opacity:0;offset-distance:0%}28.83333%{opacity:1;offset-distance:0%}32.33333%{opacity:1;offset-distance:100%}32.33433%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_0{0%,33.33233%{opacity:0;offset-distance:0%}33.33333%{opacity:1;offset-distance:0%}36.66667%{opacity:1;offset-distance:100%}36.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_1{0%,36.66567%{opacity:0;offset-distance:0%}36.66667%{opacity:1;offset-distance:0%}40.16667%{opacity:1;offset-distance:100%}40.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_2{0%,33.33233%{opacity:0;offset-distance:0%}33.33333%{opacity:1;offset-distance:0%}36.66667%{opacity:1;offset-distance:100%}36.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_3{0%,36.66567%{opacity:0;offset-distance:0%}36.66667%{opacity:1;offset-distance:0%}40.16667%{opacity:1;offset-distance:100%}40.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_4{0%,33.33233%{opacity:0;offset-distance:0%}33.33333%{opacity:1;offset-distance:0%}36.66667%{opacity:1;offset-distance:100%}36.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_5{0%,36.66567%{opacity:0;offset-distance:0%}36.66667%{opacity:1;offset-distance:0%}40.16667%{opacity:1;offset-distance:100%}40.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_6{0%,41.66567%{opacity:0;offset-distance:0%}41.66667%{opacity:1;offset-distance:0%}45.33333%{opacity:1;offset-distance:100%}45.33433%,100%{opacity:0;offset-distance:100%}}
+@keyframes f2_7{0%,45.66567%{opacity:0;offset-distance:0%}45.66667%{opacity:1;offset-distance:0%}49.33333%{opacity:1;offset-distance:100%}49.33433%,100%{opacity:0;offset-distance:100%}}
+@keyframes f3_0{0%,50.16567%{opacity:0;offset-distance:0%}50.16667%{opacity:1;offset-distance:0%}55.66667%{opacity:1;offset-distance:100%}55.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f3_1{0%,53.16567%{opacity:0;offset-distance:0%}53.16667%{opacity:1;offset-distance:0%}58.66667%{opacity:1;offset-distance:100%}58.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f3_2{0%,56.99900%{opacity:0;offset-distance:0%}57.00000%{opacity:1;offset-distance:0%}62.50000%{opacity:1;offset-distance:100%}62.50100%,100%{opacity:0;offset-distance:100%}}
+@keyframes f3_3{0%,60.66567%{opacity:0;offset-distance:0%}60.66667%{opacity:1;offset-distance:0%}66.16667%{opacity:1;offset-distance:100%}66.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f3_4{0%,52.66567%{opacity:0;offset-distance:0%}52.66667%{opacity:1;offset-distance:0%}58.16667%{opacity:1;offset-distance:100%}58.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f3_5{0%,58.83233%{opacity:0;offset-distance:0%}58.83333%{opacity:1;offset-distance:0%}64.33333%{opacity:1;offset-distance:100%}64.33433%,100%{opacity:0;offset-distance:100%}}
+@keyframes f4_0{0%,66.66567%{opacity:0;offset-distance:0%}66.66667%{opacity:1;offset-distance:0%}69.66667%{opacity:1;offset-distance:100%}69.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f4_1{0%,71.66567%{opacity:0;offset-distance:0%}71.66667%{opacity:1;offset-distance:0%}74.66667%{opacity:1;offset-distance:100%}74.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f4_2{0%,76.66567%{opacity:0;offset-distance:0%}76.66667%{opacity:1;offset-distance:0%}79.66667%{opacity:1;offset-distance:100%}79.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f4_3{0%,78.66567%{opacity:0;offset-distance:0%}78.66667%{opacity:1;offset-distance:0%}83.16667%{opacity:1;offset-distance:100%}83.16767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f5_0{0%,83.33233%{opacity:0;offset-distance:0%}83.33333%{opacity:1;offset-distance:0%}86.00000%{opacity:1;offset-distance:100%}86.00100%,100%{opacity:0;offset-distance:100%}}
+@keyframes f5_1{0%,86.33233%{opacity:0;offset-distance:0%}86.33333%{opacity:1;offset-distance:0%}89.33333%{opacity:1;offset-distance:100%}89.33433%,100%{opacity:0;offset-distance:100%}}
+@keyframes f5_2{0%,90.16567%{opacity:0;offset-distance:0%}90.16667%{opacity:1;offset-distance:0%}94.66667%{opacity:1;offset-distance:100%}94.66767%,100%{opacity:0;offset-distance:100%}}
+@keyframes f5_3{0%,92.49900%{opacity:0;offset-distance:0%}92.50000%{opacity:1;offset-distance:0%}97.00000%{opacity:1;offset-distance:100%}97.00100%,100%{opacity:0;offset-distance:100%}}
+@keyframes f5_4{0%,95.16567%{opacity:0;offset-distance:0%}95.16667%{opacity:1;offset-distance:0%}99.66667%{opacity:1;offset-distance:100%}99.66767%,100%{opacity:0;offset-distance:100%}}
+</style>
+<rect x="0" y="0" width="760" height="602" rx="16" class="wash"/>
+<text x="24" y="29" class="eyebrow" text-anchor="start">XRELAY   /   ON THE WIRE</text>
+<text x="736" y="29" class="eyebrow" text-anchor="end">N + M   /   2 ACTIVE + 1 WARM</text>
+<g class="scene" id="step1" style="animation-delay:-19.26s">
+<text x="24" y="73" class="title" text-anchor="start">Admit the lane</text>
+<text x="736" y="70" class="mono" text-anchor="end">01 / 06</text>
+<rect x="24" y="88" width="109" height="4" rx="2" fill="var(--ctl)"/>
+<rect x="144" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="264" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="384" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="504" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="624" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<path class="wire" d="M131 210 L244 145 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 278 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 383 H326 L455 210"/>
+<path class="lit" d="M481 210H641"/>
+<rect x="16" y="182" width="116" height="56" rx="10" class="card"/>
+<text x="74.0" y="206" class="head" text-anchor="middle">Client</text>
+<text x="74.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="236" y="116" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="140" class="head" text-anchor="middle">Relay A</text>
+<text x="286.0" y="162" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="248" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="272" class="head" text-anchor="middle">Relay B</text>
+<text x="286.0" y="294" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="355" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="379" class="head" text-anchor="middle">Relay C</text>
+<text x="286.0" y="401" class="state" text-anchor="middle">XDP</text>
+<rect x="445" y="182" width="120" height="56" rx="10" class="card"/>
+<text x="505.0" y="206" class="head" text-anchor="middle">Landing</text>
+<text x="505.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="630" y="182" width="112" height="56" rx="10" class="card"/>
+<text x="686.0" y="206" class="head" text-anchor="middle">QUIC</text>
+<text x="686.0" y="228" class="state" text-anchor="middle">server</text>
+<text x="286" y="193" class="state" text-anchor="middle">AUTHENTICATING</text>
+<text x="286" y="324" class="state" text-anchor="middle">candidate</text>
+<text x="286" y="431" class="state" text-anchor="middle">candidate</text>
+<text x="604" y="261" class="state" text-anchor="middle">One upstream socket</text>
+<g transform="translate(0 113)">
+<rect x="14" y="338" width="732" height="139" rx="10" class="card"/>
+<text x="30" y="365" class="eyebrow" text-anchor="start">RELAY CONTROL</text>
+<text x="30" y="401" class="head" text-anchor="start">Client ↔ relay A</text>
+<text x="30" y="432" class="mono" text-anchor="start">Hello → Challenge → Confirm → Ready</text>
+<text x="30" y="463" class="small" text-anchor="start">A reserves a NAT port and installs both XDP mappings.</text>
+</g>
+<g class="dot" style="offset-path:path('M131 210 L244 145');animation:f0_0 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M244 145 L131 210');animation:f0_1 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 145');animation:f0_2 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M244 145 L131 210');animation:f0_3 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+</g>
+<g class="scene" id="step2" style="animation-delay:-13.260000000000002s">
+<text x="24" y="73" class="title" text-anchor="start">Register at the landing</text>
+<text x="736" y="70" class="mono" text-anchor="end">02 / 06</text>
+<rect x="24" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="144" y="88" width="109" height="4" rx="2" fill="var(--ctl)"/>
+<rect x="264" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="384" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="504" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="624" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<path class="wire" d="M131 210 L244 145 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 278 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 383 H326 L455 210"/>
+<path class="lit" d="M481 210H641"/>
+<rect x="16" y="182" width="116" height="56" rx="10" class="card"/>
+<text x="74.0" y="206" class="head" text-anchor="middle">Client</text>
+<text x="74.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="236" y="116" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="140" class="head" text-anchor="middle">Relay A</text>
+<text x="286.0" y="162" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="248" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="272" class="head" text-anchor="middle">Relay B</text>
+<text x="286.0" y="294" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="355" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="379" class="head" text-anchor="middle">Relay C</text>
+<text x="286.0" y="401" class="state" text-anchor="middle">XDP</text>
+<rect x="445" y="182" width="120" height="56" rx="10" class="card"/>
+<text x="505.0" y="206" class="head" text-anchor="middle">Landing</text>
+<text x="505.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="630" y="182" width="112" height="56" rx="10" class="card"/>
+<text x="686.0" y="206" class="head" text-anchor="middle">QUIC</text>
+<text x="686.0" y="228" class="state" text-anchor="middle">server</text>
+<text x="286" y="193" class="state" text-anchor="middle">REGISTERING</text>
+<text x="286" y="324" class="state" text-anchor="middle">registered</text>
+<text x="286" y="431" class="state" text-anchor="middle">registered</text>
+<text x="604" y="261" class="state" text-anchor="middle">One upstream socket</text>
+<g transform="translate(0 113)">
+<rect x="14" y="338" width="732" height="139" rx="10" class="card"/>
+<text x="30" y="365" class="eyebrow" text-anchor="start">LANDING CONTROL</text>
+<text x="30" y="401" class="head" text-anchor="start">Same socket, second key</text>
+<text x="30" y="432" class="mono" text-anchor="start">Hello → Challenge → Confirm → Ready</text>
+<text x="30" y="463" class="small" text-anchor="start">All three groups bind lanes to the same session S.</text>
+</g>
+<g class="dot" style="offset-path:path('M131 210 L244 145 H326 L455 210');animation:f1_0 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 145 H244 L131 210');animation:f1_1 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 145 H326 L455 210');animation:f1_2 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 145 H244 L131 210');animation:f1_3 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+</g>
+<g class="scene" id="step3" style="animation-delay:-7.260000000000002s">
+<text x="24" y="73" class="title" text-anchor="start">Qualify and select</text>
+<text x="736" y="70" class="mono" text-anchor="end">03 / 06</text>
+<rect x="24" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="144" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="264" y="88" width="109" height="4" rx="2" fill="var(--ctl)"/>
+<rect x="384" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="504" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="624" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<path class="lit" d="M131 210 L244 145 H326 L455 210"/>
+<path class="lit" d="M131 210 L244 278 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 383 H326 L455 210"/>
+<path class="lit" d="M481 210H641"/>
+<rect x="16" y="182" width="116" height="56" rx="10" class="card"/>
+<text x="74.0" y="206" class="head" text-anchor="middle">Client</text>
+<text x="74.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="236" y="116" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="140" class="head" text-anchor="middle">Relay A</text>
+<text x="286.0" y="162" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="248" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="272" class="head" text-anchor="middle">Relay B</text>
+<text x="286.0" y="294" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="355" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="379" class="head" text-anchor="middle">Relay C</text>
+<text x="286.0" y="401" class="state" text-anchor="middle">XDP</text>
+<rect x="445" y="182" width="120" height="56" rx="10" class="card"/>
+<text x="505.0" y="206" class="head" text-anchor="middle">Landing</text>
+<text x="505.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="630" y="182" width="112" height="56" rx="10" class="card"/>
+<text x="686.0" y="206" class="head" text-anchor="middle">QUIC</text>
+<text x="686.0" y="228" class="state" text-anchor="middle">server</text>
+<text x="286" y="193" class="state" text-anchor="middle">ACTIVE · A</text>
+<text x="286" y="324" class="state" text-anchor="middle">ACTIVE · B</text>
+<text x="286" y="431" class="state" text-anchor="middle">WARM · C</text>
+<text x="604" y="261" class="state" text-anchor="middle">One upstream socket</text>
+<g transform="translate(0 113)">
+<rect x="14" y="338" width="732" height="139" rx="10" class="card"/>
+<text x="30" y="365" class="eyebrow" text-anchor="start">SCHEDULE 01</text>
+<text x="30" y="401" class="head" text-anchor="start">Probe ↔ Pong</text>
+<text x="30" y="432" class="mono" text-anchor="start">1232-byte baseline</text>
+<text x="30" y="463" class="small" text-anchor="start">Select / Selected confirms A + B. C stays warm.</text>
+</g>
+<g class="dot" style="offset-path:path('M131 210 L244 145 H326 L455 210');animation:f2_0 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 145 H244 L131 210');animation:f2_1 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210');animation:f2_2 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 278 H244 L131 210');animation:f2_3 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 383 H326 L455 210');animation:f2_4 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 383 H244 L131 210');animation:f2_5 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 145 H326 L455 210');animation:f2_6 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 145 H244 L131 210');animation:f2_7 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+</g>
+<g class="scene" id="step4" style="animation-delay:-1.2600000000000051s">
+<text x="24" y="73" class="title" text-anchor="start">Rotate across two active groups</text>
+<text x="736" y="70" class="mono" text-anchor="end">04 / 06</text>
+<rect x="24" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="144" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="264" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="384" y="88" width="109" height="4" rx="2" fill="var(--ctl)"/>
+<rect x="504" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="624" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<path class="lit" d="M131 210 L244 145 H326 L455 210"/>
+<path class="lit" d="M131 210 L244 278 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 383 H326 L455 210"/>
+<path class="lit" d="M481 210H641"/>
+<rect x="16" y="182" width="116" height="56" rx="10" class="card"/>
+<text x="74.0" y="206" class="head" text-anchor="middle">Client</text>
+<text x="74.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="236" y="116" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="140" class="head" text-anchor="middle">Relay A</text>
+<text x="286.0" y="162" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="248" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="272" class="head" text-anchor="middle">Relay B</text>
+<text x="286.0" y="294" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="355" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="379" class="head" text-anchor="middle">Relay C</text>
+<text x="286.0" y="401" class="state" text-anchor="middle">XDP</text>
+<rect x="445" y="182" width="120" height="56" rx="10" class="card"/>
+<text x="505.0" y="206" class="head" text-anchor="middle">Landing</text>
+<text x="505.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="630" y="182" width="112" height="56" rx="10" class="card"/>
+<text x="686.0" y="206" class="head" text-anchor="middle">QUIC</text>
+<text x="686.0" y="228" class="state" text-anchor="middle">server</text>
+<text x="286" y="193" class="state" text-anchor="middle">ACTIVE · A</text>
+<text x="286" y="324" class="state" text-anchor="middle">ACTIVE · B</text>
+<text x="286" y="431" class="state" text-anchor="middle">WARM · C</text>
+<text x="604" y="261" class="state" text-anchor="middle">One upstream socket</text>
+<g transform="translate(0 113)">
+<rect x="14" y="338" width="732" height="139" rx="10" class="card"/>
+<text x="30" y="365" class="eyebrow" text-anchor="start">XDP / FORWARD</text>
+<text x="30" y="391" class="small" text-anchor="start">Before relay A</text>
+<text x="30" y="415" class="mono" text-anchor="start">client:51000 → A:5443</text>
+<text x="30" y="438" class="bytes" text-anchor="start">ciphertext  9a 61 f0 …</text>
+<text x="388" y="391" class="small" text-anchor="start">After relay A</text>
+<text x="388" y="415" class="mono" text-anchor="start">A:42001 → landing:443</text>
+<text x="388" y="438" class="bytes" text-anchor="start">ciphertext  9a 61 f0 …</text>
+<text x="30" y="463" class="small" text-anchor="start">A and B share the data. C stays ready for repair or failover.</text>
+</g>
+<g class="dot" style="offset-path:path('M131 210 L244 145 H326 L455 210 H633');animation:f3_0 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">1</text></g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210 H633');animation:f3_1 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">2</text></g>
+<g class="dot" style="offset-path:path('M131 210 L244 145 H326 L455 210 H633');animation:f3_2 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">3</text></g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210 H633');animation:f3_3 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">4</text></g>
+<g class="dot" style="offset-path:path('M131 210 L244 383 H326 L455 210');animation:f3_4 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 383 H244 L131 210');animation:f3_5 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+</g>
+<g class="scene" id="step5" style="animation-delay:-31.26s">
+<text x="24" y="73" class="title" text-anchor="start">A stops replying. B keeps carrying data.</text>
+<text x="736" y="70" class="mono" text-anchor="end">05 / 06</text>
+<rect x="24" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="144" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="264" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="384" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="504" y="88" width="109" height="4" rx="2" fill="var(--ctl)"/>
+<rect x="624" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<path class="wire" d="M131 210 L244 145 H326 L455 210"/>
+<path class="lit" d="M131 210 L244 278 H326 L455 210"/>
+<path class="wire" d="M131 210 L244 383 H326 L455 210"/>
+<path class="lit" d="M481 210H641"/>
+<rect x="16" y="182" width="116" height="56" rx="10" class="card"/>
+<text x="74.0" y="206" class="head" text-anchor="middle">Client</text>
+<text x="74.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="236" y="116" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="140" class="head" text-anchor="middle">Relay A</text>
+<text x="286.0" y="162" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="248" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="272" class="head" text-anchor="middle">Relay B</text>
+<text x="286.0" y="294" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="355" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="379" class="head" text-anchor="middle">Relay C</text>
+<text x="286.0" y="401" class="state" text-anchor="middle">XDP</text>
+<rect x="445" y="182" width="120" height="56" rx="10" class="card"/>
+<text x="505.0" y="206" class="head" text-anchor="middle">Landing</text>
+<text x="505.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="630" y="182" width="112" height="56" rx="10" class="card"/>
+<text x="686.0" y="206" class="head" text-anchor="middle">QUIC</text>
+<text x="686.0" y="228" class="state" text-anchor="middle">server</text>
+<text x="286" y="193" class="state" text-anchor="middle">A · NO REPLY</text>
+<text x="286" y="324" class="state" text-anchor="middle">ACTIVE · B</text>
+<text x="286" y="431" class="state" text-anchor="middle">WARM · C</text>
+<text x="604" y="261" class="state" text-anchor="middle">One upstream socket</text>
+<path d="m176 173 14 14m0-14-14 14" fill="none" stroke="var(--fail)" stroke-width="4"/>
+<g transform="translate(0 113)">
+<rect x="14" y="338" width="732" height="139" rx="10" class="card"/>
+<text x="30" y="365" class="eyebrow" text-anchor="start">HEALTH PROBES</text>
+<text x="30" y="401" class="head" text-anchor="start">Three missed baseline probes on A</text>
+<text x="30" y="432" class="mono" text-anchor="start">B stays active. C is already qualified.</text>
+<text x="30" y="463" class="small" text-anchor="start">A missing receipt can trigger a repair through another relay.</text>
+</g>
+<g class="dot" style="offset-path:path('M131 210 L244 145');animation:f4_0 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 145');animation:f4_1 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 145');animation:f4_2 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210 H633');animation:f4_3 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">5</text></g>
+</g>
+<g class="scene" id="step6" style="animation-delay:-25.26s">
+<text x="24" y="73" class="title" text-anchor="start">Promote C and keep B</text>
+<text x="736" y="70" class="mono" text-anchor="end">06 / 06</text>
+<rect x="24" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="144" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="264" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="384" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="504" y="88" width="109" height="4" rx="2" fill="var(--line)"/>
+<rect x="624" y="88" width="109" height="4" rx="2" fill="var(--ctl)"/>
+<path class="wire" d="M131 210 L244 145 H326 L455 210"/>
+<path class="lit" d="M131 210 L244 278 H326 L455 210"/>
+<path class="lit" d="M131 210 L244 383 H326 L455 210"/>
+<path class="lit" d="M481 210H641"/>
+<rect x="16" y="182" width="116" height="56" rx="10" class="card"/>
+<text x="74.0" y="206" class="head" text-anchor="middle">Client</text>
+<text x="74.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="236" y="116" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="140" class="head" text-anchor="middle">Relay A</text>
+<text x="286.0" y="162" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="248" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="272" class="head" text-anchor="middle">Relay B</text>
+<text x="286.0" y="294" class="state" text-anchor="middle">XDP</text>
+<rect x="236" y="355" width="100" height="56" rx="10" class="card"/>
+<text x="286.0" y="379" class="head" text-anchor="middle">Relay C</text>
+<text x="286.0" y="401" class="state" text-anchor="middle">XDP</text>
+<rect x="445" y="182" width="120" height="56" rx="10" class="card"/>
+<text x="505.0" y="206" class="head" text-anchor="middle">Landing</text>
+<text x="505.0" y="228" class="state" text-anchor="middle">session S</text>
+<rect x="630" y="182" width="112" height="56" rx="10" class="card"/>
+<text x="686.0" y="206" class="head" text-anchor="middle">QUIC</text>
+<text x="686.0" y="228" class="state" text-anchor="middle">server</text>
+<text x="286" y="193" class="state" text-anchor="middle">A · OFFLINE</text>
+<text x="286" y="324" class="state" text-anchor="middle">ACTIVE · B</text>
+<text x="286" y="431" class="state" text-anchor="middle">ACTIVE · C</text>
+<text x="604" y="261" class="state" text-anchor="middle">One upstream socket</text>
+<path d="m176 173 14 14m0-14-14 14" fill="none" stroke="var(--fail)" stroke-width="4"/>
+<g transform="translate(0 113)">
+<rect x="14" y="338" width="732" height="139" rx="10" class="card"/>
+<text x="30" y="365" class="eyebrow" text-anchor="start">SCHEDULE 02</text>
+<text x="30" y="401" class="head" text-anchor="start">Select {B, C} → Selected</text>
+<text x="30" y="432" class="mono" text-anchor="start">Session S · same upstream socket</text>
+<text x="30" y="463" class="small" text-anchor="start">B and C share the traffic. The QUIC server sees the same UDP peer.</text>
+</g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210');animation:f5_0 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M455 210 L326 278 H244 L131 210');animation:f5_1 36s linear -19.26s infinite"><circle r="6" class="ctrl"/></g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210 H633');animation:f5_2 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">6</text></g>
+<g class="dot" style="offset-path:path('M131 210 L244 383 H326 L455 210 H633');animation:f5_3 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">7</text></g>
+<g class="dot" style="offset-path:path('M131 210 L244 278 H326 L455 210 H633');animation:f5_4 36s linear -19.26s infinite"><rect x="-13" y="-10" width="26" height="20" rx="4" class="payload"/><text y="5" text-anchor="middle" style="fill:var(--panel);font:bold 15px monospace">8</text></g>
+</g>
+</svg>

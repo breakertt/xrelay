@@ -1,0 +1,31 @@
+[Unit]
+Description=Authenticated xrelay %i
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/sys/fs/bpf
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=exec
+ExecStart=/opt/xrelay/xrelay %i /etc/xrelay/%i.json
+ExecStopPost=/opt/xrelay/xrelayctl cleanup %i
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=8
+KillMode=control-group
+RuntimeDirectory=xrelay-%i
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=XRELAY_HEALTH_FILE=/run/xrelay-%i/health.json
+Environment=PATH=/opt/xrelay:/usr/sbin:/usr/bin:/sbin:/bin
+UMask=0077
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf /run/xrelay-%i
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON CAP_SYS_RESOURCE
+
+[Install]
+WantedBy=multi-user.target

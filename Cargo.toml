@@ -1,0 +1,21 @@
+[package]
+name = "xrelay"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Authenticated multipath UDP forwarding for QUIC"
+repository = "https://github.com/breakertt/xrelay"
+
+[dependencies]
+anyhow = "1"
+chacha20poly1305 = "0.10.1"
+rand = "0.8.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
+siphasher = "1.0.5"
+
+[[example]]
+name = "relay_fixture"
+path = "tests/fixtures/relay_fixture.rs"
