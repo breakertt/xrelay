@@ -197,10 +197,10 @@ The count resets with the schedule. A negative delay means that the path beats t
 
 An encrypted table carries up to 64 keyed fingerprints and the original path of each datagram.
 Each fingerprint uses four bytes. The table uses three bits per path selection before serialization.
-The sender transmits the table before the data on up to two paths in the batch.
+For ordinary batches, the sender transmits the table before the data on up to two paths.
 The receiver uses the fingerprints only for order. It checks the full datagram for duplicates.
 
-Each direction changes its receive order when the first valid table for a newer schedule arrives.
+When the first valid table for a newer schedule arrives, the receiver starts a new sequence for that direction.
 Until then, the receiver can still use the previous table sequence and path list.
 The client can order replies for a pending proposal before the acknowledgement arrives. A table never authorizes transmission.
 At the change, the receiver forwards packets with known positions in the old sequence before packets in the new sequence.
@@ -216,6 +216,9 @@ The sender marks a burst's first datagram only in a single-packet batch.
 If all tables are available, a marked datagram can skip up to four missing marked datagrams.
 If later originals arrive on each missing path, it can skip the gap after 8 ms.
 For up to two queued packets, a missing table can also shorten a gap of one or two positions to 8 ms.
+
+In a three-group burst, copies of earlier packets can still arrive on other paths.
+The receiver waits up to 88 ms for earlier positions in the same replicated table.
 The receiver checks these deadlines on each pass through the event loop.
 Queue pressure or a schedule change can release data earlier. Packets can still arrive out of order.
 
@@ -232,6 +235,10 @@ An encrypted receipt uses at most 228 bytes. Each binding has an independent rec
 The receiver accepts each of the last 64 receipt sequence numbers once, in any order.
 Receipts confirm arrival at the relay endpoint. They do not confirm application processing or renew a binding.
 When three groups can carry an immediate burst, the sender uses both repair copies at once.
+It sends the table before each original and each repair.
+Consecutive tables in that burst repeat earlier fingerprints and paths, up to four positions in total.
+When the schedule changes or the burst ends, the sender starts a new table.
+
 The encrypted order table then tells the receiver to omit receipts for that batch.
 The receiver remembers up to 32 such fingerprints for one second. It still records delivery on each lane.
 If data arrives before the table, the receiver sends the usual receipt.

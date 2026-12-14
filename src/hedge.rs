@@ -125,6 +125,7 @@ pub struct Hedge {
     sequence: u64,
     last: Option<Instant>,
     burst: usize,
+    prefix: Option<Index>,
     monitor: bool,
     pending: Vec<Pending>,
     budget: Budget,
@@ -201,9 +202,12 @@ impl Hedge {
         if self.generation != schedule.generation {
             self.generation = schedule.generation;
             self.sequence = 0;
+            self.prefix = None;
         }
         let mut table = Vec::new();
         let mut race = false;
+        let mut replicated = false;
+        let mut other = None;
         if self.monitor {
             schedule.handoff(lanes, codec, self.sid, server, now, stats)?;
             if let Some(head) = self.staged.first() {
@@ -213,6 +217,7 @@ impl Hedge {
                     .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(30))
                 {
                     self.burst = 0;
+                    self.prefix = None;
                 }
                 self.burst = self.burst.saturating_add(self.staged.len());
                 let backups = if self.burst <= 4 || schedule.routes.len() < 2 {
@@ -224,24 +229,32 @@ impl Hedge {
                     && backups
                         .iter()
                         .any(|p| p.id == head.lane && p.plan.wait_ms >= 100);
+                let prefix = self.prefix.take();
                 if schedule.routes.len() > 1 || !backups.is_empty() {
-                    let mut index = Index::new(self.sid, schedule.generation, self.sequence + 1);
-                    // Keep the original order within a burst. Only standalone
-                    // exchanges can skip another standalone exchange.
-                    if race && self.burst == 1 {
-                        index.flags |= Index::LEADER;
-                    }
-                    // Once all three groups transmit immediately there is no
-                    // pending repair left for a receipt to cancel.
                     if race {
                         let largest = self.staged.iter().map(|p| p.data.len()).max().unwrap();
                         let groups = backups
                             .iter()
                             .filter(|p| p.ceiling >= largest)
                             .fold(0u8, |mask, p| mask | (1 << p.plan.group));
-                        if groups.count_ones() >= 3 {
-                            index.flags |= Index::NO_RECEIPT;
-                        }
+                        replicated = groups.count_ones() >= 3;
+                    }
+                    // A fast path can lose both the first datagram and its
+                    // table. Repeat the positions, not the payloads.
+                    let mut index = prefix.filter(|_| replicated).unwrap_or_else(|| {
+                        Index::new(self.sid, schedule.generation, self.sequence + 1)
+                    });
+                    if race && self.burst == 1 {
+                        index.flags |= Index::LEADER;
+                    }
+                    if replicated {
+                        index.flags |= Index::NO_RECEIPT;
+                    } else {
+                        other = self
+                            .staged
+                            .iter()
+                            .map(|p| p.lane)
+                            .find(|&id| id != head.lane);
                     }
                     for p in &self.staged {
                         let path = schedule
@@ -257,14 +270,8 @@ impl Hedge {
                     }
                     self.sequence += self.staged.len() as u64;
                     table = codec.index(&index, server)?;
-                    let other = self.staged.iter().find(|p| p.lane != head.lane);
-                    for lane in std::iter::once(head.lane).chain(other.map(|p| p.lane)) {
-                        let _ = stats.control(
-                            lanes
-                                .transmit(lane, &table, now, false)
-                                .map(|_| table.len()),
-                        );
-                        schedule.charge(lane, now, table.len());
+                    if replicated && self.burst < 4 {
+                        self.prefix = Some(index);
                     }
                 }
             }
@@ -275,6 +282,18 @@ impl Hedge {
             let data = &p.data[..];
             let overlap = p.copy;
             let first = p.lane;
+            // A replicated packet can be the only survivor of the batch.
+            // Give each original the same table coverage as its repairs.
+            if replicated || (i == 0 && !table.is_empty()) {
+                for lane in std::iter::once(first).chain(other) {
+                    let _ = stats.control(
+                        lanes
+                            .transmit(lane, &table, now, false)
+                            .map(|_| table.len()),
+                    );
+                    schedule.charge(lane, now, table.len());
+                }
+            }
             for id in std::iter::once(first).chain(overlap) {
                 let result = lanes.transmit(id, data, now, self.monitor);
                 stats.sent(result.is_ok(), data.len());
@@ -563,6 +582,58 @@ mod tests {
             };
             assert_eq!(m.flags & Index::NO_RECEIPT != 0, skip);
             assert_eq!(stats.early_copies, if skip { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn a_later_race_recovers_the_first_table_before_its_copy_arrives() {
+        let now = Instant::now();
+        let sid = [4; 16];
+        let codec = Codec::new(&[2; 32]);
+        let mut schedule = ScheduleState::default();
+        assert!(schedule.apply(1, &vec![(0, 1)], now));
+        let mut tx = Hedge::new(true, sid);
+        let mut paths = Capture(vec![path(1, 0), path(2, 1), path(3, 2)], vec![]);
+        let mut stats = Counters::default();
+        for (ms, n) in [(0, 1), (2, 2), (40, 3)] {
+            let at = now + Duration::from_millis(ms);
+            paths.1.clear();
+            assert!(tx.forward(&mut paths, &mut schedule, &[n], at, false));
+            if n == 3 {
+                assert!(tx.forward(&mut paths, &mut schedule, &[4], at, false));
+            }
+            tx.flush(&mut paths, &mut schedule, &codec, false, at, &mut stats)
+                .unwrap();
+            if n == 1 {
+                continue;
+            }
+            let Decoded::Index(m) = codec.decode(&paths.1[0].1, false) else {
+                panic!()
+            };
+            if n == 3 {
+                // A fresh burst starts a new table. Either original can
+                // survive the loss of the other and its preceding table.
+                assert_eq!((m.base, m.tags.len()), (3, 2));
+                assert_eq!(paths.1[0], paths.1[2]);
+                assert_eq!(paths.1[1].1, [3]);
+                assert_eq!(paths.1[3].1, [4]);
+                continue;
+            }
+            let mut rx = crate::order::Order::default();
+            rx.index(m, sid, &schedule);
+            rx.receive(&schedule, sid, 1, Box::new([2]), at);
+            let mut out = vec![];
+            let mut send = |d: &[u8]| {
+                out.extend_from_slice(d);
+                Ok(d.len())
+            };
+            let early = at + Duration::from_millis(12);
+            rx.drain(&schedule, early, &mut stats, &mut send);
+            let later = at + Duration::from_millis(35);
+            rx.receive(&schedule, sid, 2, Box::new([1]), later);
+            rx.drain(&schedule, later, &mut stats, &mut send);
+            assert_eq!(out, [1, 2]);
+            assert_eq!(stats.order_timeouts, 0);
         }
     }
 

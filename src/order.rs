@@ -61,6 +61,7 @@ struct Expected {
     seq: u64,
     path: u8,
     race: bool,
+    prefix: u8,
     delivered: bool,
 }
 
@@ -168,7 +169,12 @@ impl Order {
             *slot = Expected {
                 seq,
                 path: m.path(i) as u8,
-                race: m.flags & Index::LEADER != 0,
+                race: i == 0 && m.flags & Index::LEADER != 0,
+                prefix: if m.flags & Index::NO_RECEIPT != 0 {
+                    i as u8
+                } else {
+                    0
+                },
                 delivered: false,
             };
             if m.flags & Index::NO_RECEIPT != 0 {
@@ -313,9 +319,12 @@ impl Order {
         // A lost table on a sparse exchange must not stall the next round
         // for a full bulk window. Never use packet size as a priority signal.
         let sparse = self.ready.len() <= 2 && self.pending.is_empty() && seq - self.next <= 2;
+        // Progress on one path says nothing about the other racing copies
+        // of earlier packets in this burst.
+        let prefix = self.expected(seq).map_or(0, |s| u64::from(s.prefix));
         (self.next..seq).all(|n| {
             if let Some(slot) = self.expected(n) {
-                slot.delivered || self.progress[usize::from(slot.path)] > n
+                slot.delivered || (seq - n > prefix && self.progress[usize::from(slot.path)] > n)
             } else {
                 sparse
             }
@@ -428,6 +437,22 @@ mod tests {
         assert!(!o.needs_receipt(&SID, b"x", now + LONG));
         assert!(o.needs_receipt(&SID, b"y", now));
         assert!(o.needs_receipt(&SID, b"x", now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn replicated_gap_expires_even_when_every_copy_is_lost() {
+        let s = schedule();
+        let now = Instant::now();
+        let mut o = Order::default();
+        let mut table = Index::new(SID, 1, 1);
+        table.flags = Index::NO_RECEIPT | Index::LEADER;
+        table.push(0, &[1]);
+        table.push(0, &[2]);
+        o.index(table, SID, &s);
+        o.receive(&s, SID, 12, Box::new([2]), now);
+        assert!(drain(&mut o, &s, now + SHORT).is_empty());
+        assert_eq!(drain(&mut o, &s, now + LONG), [2]);
+        assert!(drain(&mut o, &s, now + LONG * 2).is_empty());
     }
 
     #[test]
