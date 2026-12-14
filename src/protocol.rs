@@ -49,7 +49,7 @@ pub struct Index {
     pub tags: Vec<[u8; 4]>,
     // Three bit planes encode up to eight paths for each of 64 datagrams.
     pub routes: [u64; 3],
-    pub race: bool,
+    pub flags: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

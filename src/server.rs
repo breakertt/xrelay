@@ -377,9 +377,14 @@ impl Server {
             b.delivery
                 .receipt(b.token, lane, &ack, &mut session.hedge, stats);
         } else if !self.config.deduplicate
-            || !b
-                .delivery
-                .duplicate(&b.token, data, now, &mut session.dedup, stats)
+            || !b.delivery.duplicate(
+                &b.token,
+                data,
+                now,
+                &mut session.dedup,
+                session.hedge.order.needs_receipt(&sid, data, now),
+                stats,
+            )
         {
             session.schedule.sample(lane, arrival, data.len());
             if self.config.deduplicate && session.hedge.order.active(&session.schedule) {

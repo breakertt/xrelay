@@ -876,7 +876,16 @@ impl Session {
                 Decoded::Unauthenticated => {
                     let delivery = &mut lane.delivery;
                     if config.deduplicate
-                        && delivery.duplicate(&lane.token, data, now, &mut self.dedup, stats)
+                        && delivery.duplicate(
+                            &lane.token,
+                            data,
+                            now,
+                            &mut self.dedup,
+                            self.hedge
+                                .order
+                                .needs_receipt(&self.membership.id, data, now),
+                            stats,
+                        )
                     {
                         continue;
                     }

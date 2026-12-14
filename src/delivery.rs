@@ -48,9 +48,13 @@ impl Delivery {
         data: &[u8],
         now: Instant,
         cache: &mut Dedup,
+        acknowledge: bool,
         stats: &mut Counters,
     ) -> bool {
-        self.received(token, data, now);
+        let hash = self.received(token, data, now);
+        if acknowledge {
+            self.receipts.observe(hash, now);
+        }
         let duplicate = cache.duplicate(data, now);
         stats.duplicates += u64::from(duplicate);
         duplicate
@@ -70,13 +74,13 @@ impl Delivery {
         }
     }
 
-    fn received(&mut self, token: &[u8; 16], data: &[u8], now: Instant) {
+    fn received(&mut self, token: &[u8; 16], data: &[u8], now: Instant) -> u64 {
         if self.received.len() == HISTORY {
             self.evicted = self.received.pop_front().map(|r| r.0);
         }
         let hash = tag(token, data);
         self.received.push_back((now, hash));
-        self.receipts.observe(hash, now);
+        hash
     }
 
     pub fn report(&mut self, now: Instant, request: Option<&Report>) -> Report {

@@ -21,6 +21,9 @@ fn key(sid: &SessionId, data: &[u8]) -> Tag {
 }
 
 impl Index {
+    pub const LEADER: u8 = 1;
+    pub const NO_RECEIPT: u8 = 2;
+
     pub fn new(session: SessionId, generation: u64, base: u64) -> Self {
         Self {
             session,
@@ -28,7 +31,7 @@ impl Index {
             base,
             tags: vec![],
             routes: [0; 3],
-            race: false,
+            flags: 0,
         }
     }
 
@@ -56,6 +59,8 @@ struct Packet {
 #[derive(Default)]
 pub struct Order {
     generation: u64,
+    // Retain a short history for copies that arrive after first delivery.
+    quiet: VecDeque<(Instant, Tag)>,
     next: u64,
     tags: VecDeque<(Tag, u64)>,
     expected: Vec<(u64, usize, bool)>,
@@ -80,6 +85,7 @@ impl Order {
         self.generation = generation;
         self.next = 1;
         self.tags.clear();
+        self.quiet.clear();
         self.progress.fill(0);
         self.expected = vec![(0, 0, false); 2 * LIMIT];
         true
@@ -110,7 +116,13 @@ impl Order {
             if slot.0 >= seq {
                 continue;
             }
-            *slot = (seq, m.path(i), m.race);
+            *slot = (seq, m.path(i), m.flags & Index::LEADER != 0);
+            if m.flags & Index::NO_RECEIPT != 0 {
+                if self.quiet.len() == 32 {
+                    self.quiet.pop_front();
+                }
+                self.quiet.push_back((Instant::now(), hash));
+            }
             if let Some(j) = self.pending.iter().position(|&(h, _)| h == hash) {
                 let (_, p) = self.pending.remove(j).unwrap();
                 self.matched(seq, p);
@@ -121,6 +133,21 @@ impl Order {
                 self.tags.push_back((hash, seq));
             }
         }
+    }
+
+    pub fn needs_receipt(&mut self, sid: &SessionId, data: &[u8], now: Instant) -> bool {
+        while self
+            .quiet
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
+        {
+            self.quiet.pop_front();
+        }
+        if self.quiet.is_empty() {
+            return true;
+        }
+        let hash = key(sid, data);
+        !self.quiet.iter().rev().any(|&(_, h)| h == hash)
     }
 
     pub fn receive(
@@ -320,6 +347,23 @@ mod tests {
     }
 
     #[test]
+    fn fully_replicated_data_skips_receipts_even_after_first_delivery() {
+        let s = schedule();
+        let mut o = Order::default();
+        let mut m = Index::new(SID, 1, 1);
+        m.flags = Index::NO_RECEIPT | Index::LEADER;
+        m.push(0, b"x");
+        o.index(m, SID, &s);
+        let now = Instant::now();
+        assert!(!o.needs_receipt(&SID, b"x", now));
+        o.receive(&s, SID, 12, Box::new(*b"x"), now);
+        assert_eq!(drain(&mut o, &s, now), b"x");
+        assert!(!o.needs_receipt(&SID, b"x", now + LONG));
+        assert!(o.needs_receipt(&SID, b"y", now));
+        assert!(o.needs_receipt(&SID, b"x", now + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn standalone_races_skip_only_known_standalone_gaps() {
         let s = schedule();
         let now = Instant::now();
@@ -327,7 +371,9 @@ mod tests {
             let mut o = Order::default();
             for seq in 1..=2 {
                 let mut m = Index::new(SID, 1, seq);
-                m.race = seq == 2 || sparse;
+                if seq == 2 || sparse {
+                    m.flags = Index::LEADER;
+                }
                 m.push(0, &[seq as u8]);
                 o.index(m, SID, &s);
             }

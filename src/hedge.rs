@@ -215,17 +215,34 @@ impl Hedge {
                     self.burst = 0;
                 }
                 self.burst = self.burst.saturating_add(self.staged.len());
-                if self.burst <= 4 {
-                    race = lanes
-                        .backups()
+                let backups = if self.burst <= 4 || schedule.routes.len() < 2 {
+                    lanes.backups()
+                } else {
+                    Vec::new()
+                };
+                race = self.burst <= 4
+                    && backups
                         .iter()
                         .any(|p| p.id == head.lane && p.plan.wait_ms >= 100);
-                }
-                if schedule.routes.len() > 1 || !lanes.backups().is_empty() {
+                if schedule.routes.len() > 1 || !backups.is_empty() {
                     let mut index = Index::new(self.sid, schedule.generation, self.sequence + 1);
                     // Keep the original order within a burst. Only standalone
                     // exchanges can skip another standalone exchange.
-                    index.race = race && self.burst == 1;
+                    if race && self.burst == 1 {
+                        index.flags |= Index::LEADER;
+                    }
+                    // Once all three groups transmit immediately there is no
+                    // pending repair left for a receipt to cancel.
+                    if race {
+                        let largest = self.staged.iter().map(|p| p.data.len()).max().unwrap();
+                        let groups = backups
+                            .iter()
+                            .filter(|p| p.ceiling >= largest)
+                            .fold(0u8, |mask, p| mask | (1 << p.plan.group));
+                        if groups.count_ones() >= 3 {
+                            index.flags |= Index::NO_RECEIPT;
+                        }
+                    }
                     for p in &self.staged {
                         let path = schedule
                             .position(p.lane)
@@ -506,28 +523,51 @@ mod tests {
         assert!(!h.due(now + SECOND));
     }
 
+    struct Capture(Vec<Path>, Vec<(u64, Vec<u8>)>);
+    impl Paths for Capture {
+        fn ceiling(&self, id: u64) -> Option<usize> {
+            self.0.iter().find(|p| p.id == id).map(|p| p.ceiling)
+        }
+        fn backups(&self) -> Vec<Path> {
+            self.0.clone()
+        }
+        fn transmit(
+            &mut self,
+            id: u64,
+            data: &[u8],
+            _: Instant,
+            monitor: bool,
+        ) -> std::io::Result<Option<(Path, u64)>> {
+            self.1.push((id, data.to_vec()));
+            Ok(monitor.then(|| (self.0[id as usize - 1], tag(&[1; 16], data))))
+        }
+    }
+
+    #[test]
+    fn only_three_distinct_fitting_groups_can_skip_receipts() {
+        let now = Instant::now();
+        let codec = Codec::new(&[2; 32]);
+        for (group, ceiling, skip) in [(1, 1400, false), (2, 1232, false), (2, 1400, true)] {
+            let mut third = path(3, group);
+            third.ceiling = ceiling;
+            let mut paths = Capture(vec![path(1, 0), path(2, 1), third], vec![]);
+            let mut schedule = ScheduleState::default();
+            assert!(schedule.apply(1, &vec![(0, 1)], now));
+            let mut h = Hedge::new(true, [3; 16]);
+            assert!(h.forward(&mut paths, &mut schedule, &[1; 1280], now, false));
+            let mut stats = Counters::default();
+            h.flush(&mut paths, &mut schedule, &codec, false, now, &mut stats)
+                .unwrap();
+            let Decoded::Index(m) = codec.decode(&paths.1[0].1, false) else {
+                panic!()
+            };
+            assert_eq!(m.flags & Index::NO_RECEIPT != 0, skip);
+            assert_eq!(stats.early_copies, if skip { 2 } else { 1 });
+        }
+    }
+
     #[test]
     fn faster_repair_does_not_wait_for_the_primary_table() {
-        #[derive(Default)]
-        struct Pair(Vec<(u64, Vec<u8>)>);
-        impl Paths for Pair {
-            fn ceiling(&self, _: u64) -> Option<usize> {
-                Some(1400)
-            }
-            fn backups(&self) -> Vec<Path> {
-                vec![path(1, 0), path(2, 1)]
-            }
-            fn transmit(
-                &mut self,
-                id: u64,
-                data: &[u8],
-                _: Instant,
-                monitor: bool,
-            ) -> std::io::Result<Option<(Path, u64)>> {
-                self.0.push((id, data.to_vec()));
-                Ok(monitor.then(|| (self.backups()[id as usize - 1], tag(&[1; 16], data))))
-            }
-        }
         let now = Instant::now();
         let mut schedule = ScheduleState::default();
         assert!(schedule.apply(1, &vec![(0, 1)], now));
@@ -535,7 +575,7 @@ mod tests {
         let codec = Codec::new(&[2; 32]);
         let mut tx = Hedge::new(true, sid);
         let mut rx = Hedge::new(true, sid);
-        let mut paths = Pair::default();
+        let mut paths = Capture(vec![path(1, 0), path(2, 1)], vec![]);
         let mut stats = Counters::default();
         assert!(tx.forward(&mut paths, &mut schedule, b"first", now, true));
         assert!(tx.forward(&mut paths, &mut schedule, b"second", now, false));
@@ -544,7 +584,7 @@ mod tests {
         // Only the repair path and the second original arrive.
         let mut delivered = vec![];
         for (id, data) in paths
-            .0
+            .1
             .into_iter()
             .filter(|(id, d)| *id == 2 || d == b"second")
         {

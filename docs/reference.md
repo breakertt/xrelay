@@ -216,6 +216,10 @@ Each receiver batches up to 16 keyed fingerprints for eight milliseconds, with a
 An encrypted receipt uses at most 228 bytes. Each binding has an independent receipt sequence.
 The receiver accepts each of the last 64 receipt sequence numbers once, in any order.
 Receipts confirm arrival at the relay endpoint. They do not confirm application processing or renew a binding.
+When three groups can carry an immediate burst, the sender uses both repair copies at once.
+The encrypted order table then tells the receiver to omit receipts for that batch.
+The receiver remembers up to 32 such fingerprints for one second. It still records delivery on each lane.
+If data arrives before the table, the receiver sends the usual receipt.
 
 Each session tracks at most 32 originals per direction per second, with at most 32 outstanding.
 Only the first 16 slots can hold ordinary repairs. Immediate copies can use any slot.
