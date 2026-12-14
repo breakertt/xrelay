@@ -204,6 +204,7 @@ Queue pressure or a schedule change can release data earlier. Packets can still 
 Both endpoints must support repair and discard duplicates. The client must permit at least two groups.
 An authenticated probe authorizes a repair path and supplies its group, score and timeout. The Pong confirms support.
 The original datagram still requires an acknowledged schedule. A repair can use a different authorized group without a schedule change.
+Before each repair, the sender repeats the original encrypted order table on the repair path.
 Each path must have a valid binding and a verified payload ceiling large enough for the datagram.
 
 Each receiver batches up to 16 keyed fingerprints for eight milliseconds, with a limit of 32 fingerprints per lane per second.
