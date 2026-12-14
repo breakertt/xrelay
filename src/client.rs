@@ -921,7 +921,7 @@ impl Session {
                     }
                     let Some(app) = self.app else { continue };
                     let schedule = &mut self.selection.active;
-                    schedule.sample(lane.id, packet.arrival_us(), len);
+                    schedule.sample(lane.id, packet.arrival_us(), len, now);
                     if config.deduplicate && self.hedge.order.active(schedule) {
                         self.last_data = now;
                         self.hedge.order.receive(

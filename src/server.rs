@@ -388,7 +388,7 @@ impl Server {
                 stats,
             )
         {
-            session.schedule.sample(lane, arrival, data.len());
+            session.schedule.sample(lane, arrival, data.len(), now);
             if self.config.deduplicate && session.hedge.order.active(&session.schedule) {
                 session
                     .hedge

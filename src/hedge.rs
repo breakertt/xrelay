@@ -563,6 +563,47 @@ mod tests {
     }
 
     #[test]
+    fn either_direction_resumes_timing_without_waiting_for_the_idle_deadline() {
+        let start = Instant::now();
+        let codec = Codec::new(&[2; 32]);
+        for receive in [false, true] {
+            let mut schedule = ScheduleState::default();
+            assert!(schedule.apply(1, &vec![(0, 1), (1, 2)], start));
+            let mut paths = Capture(vec![path(1, 0), path(2, 1)], vec![]);
+            let mut stats = Counters::default();
+            let mut round = |s: &mut ScheduleState, ms| {
+                paths.1.clear();
+                s.probe(
+                    &mut paths,
+                    &codec,
+                    [3; 16],
+                    false,
+                    start + Duration::from_millis(ms),
+                    &mut stats,
+                )
+                .unwrap();
+                paths.1.len()
+            };
+            for ms in [0, 120, 240, 360, 480] {
+                assert_eq!(round(&mut schedule, ms), 2);
+            }
+            assert_eq!(round(&mut schedule, 1379), 0);
+            assert_eq!(round(&mut schedule, 1380), 2);
+            let now = start + Duration::from_millis(1400);
+            if receive {
+                schedule.sample(1, 1_400_000, 1200, now);
+            } else {
+                schedule.charge(1, now, 1200);
+            }
+            assert_eq!(round(&mut schedule, 1499), 0);
+            assert_eq!(round(&mut schedule, 1500), 2);
+            assert_eq!(round(&mut schedule, 1620), 2);
+            assert_eq!(round(&mut schedule, 2401), 0);
+            assert_eq!(round(&mut schedule, 2520), 2);
+        }
+    }
+
+    #[test]
     fn only_three_distinct_fitting_groups_can_skip_receipts() {
         let now = Instant::now();
         let codec = Codec::new(&[2; 32]);

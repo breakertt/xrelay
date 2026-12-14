@@ -184,7 +184,9 @@ Switching groups does not send extra copies through the previous primary.
 ### Arrival time and packet order
 
 With duplicate suppression and multiple active groups, each endpoint sends a timing probe on each primary lane.
-The interval is 120 ms at startup and during traffic. After four rounds, idle paths use 900 ms.
+The first four intervals are 120 ms. After one second without traffic in either direction, the interval increases to 900 ms.
+When traffic resumes, each endpoint measures the 120 ms interval from its last probe.
+This lets a receiver send feedback during a one-way transfer.
 The receiver uses one probe as a time reference for all paths. This cancels a constant clock offset between the endpoints.
 Each path can return feedback for all paths. A sample expires after three seconds.
 The sender estimates the queue time from packet sizes and the arrival intervals of large datagrams.

@@ -99,7 +99,8 @@ impl Path {
 pub struct Estimator {
     start: Option<Instant>,
     origin: Option<(i64, Instant)>,
-    next: Option<Instant>,
+    last_probe: Option<Instant>,
+    last_data: Option<Instant>,
     seq: u64,
     paths: Vec<Path>,
     fastest: Option<usize>,
@@ -280,14 +281,16 @@ impl ScheduleState {
         self.routes.iter().position(|r| r.1 == lane)
     }
 
-    pub fn sample(&mut self, lane: u64, us: i64, len: usize) {
+    pub fn sample(&mut self, lane: u64, us: i64, len: usize, now: Instant) {
         if let Some(i) = self.position(lane) {
+            self.timing.last_data = Some(now);
             self.timing.paths[i].sample(us, len);
         }
     }
 
     pub fn charge(&mut self, lane: u64, now: Instant, len: usize) {
         if let Some(i) = self.position(lane) {
+            self.timing.last_data = Some(now);
             let path = &mut self.timing.paths[i];
             // A stale rate estimate must not create a permanent virtual queue.
             path.finish = Some(path.end(now, len).min(now + Duration::from_millis(250)));
@@ -338,14 +341,21 @@ impl ScheduleState {
         stats: &mut Counters,
     ) -> anyhow::Result<()> {
         let t = &mut self.timing;
-        if self.routes.len() < 2 || t.next.is_some_and(|at| now < at) {
+        if self.routes.len() < 2 {
             return Ok(());
         }
-        let busy = t.paths.iter().any(|p| {
-            p.finish
-                .is_some_and(|end| now.duration_since(end) < Duration::from_secs(1))
-        });
-        t.next = Some(now + Duration::from_millis(if busy || t.seq < 4 { 120 } else { 900 }));
+        // A receiver also sends feedback. Recheck the interval on traffic
+        // instead of committing both directions to an idle deadline.
+        let busy = t
+            .last_data
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
+        let interval = Duration::from_millis(if busy || t.seq <= 4 { 120 } else { 900 });
+        if t.last_probe
+            .is_some_and(|at| now.duration_since(at) < interval)
+        {
+            return Ok(());
+        }
+        t.last_probe = Some(now);
         t.seq += 1;
         let start = t.start.unwrap();
         for (i, &(_, lane)) in self.routes.iter().enumerate() {
