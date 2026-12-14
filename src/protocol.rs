@@ -49,13 +49,15 @@ pub struct Index {
     pub tags: Vec<[u8; 4]>,
     // Three bit planes encode up to eight paths for each of 64 datagrams.
     pub routes: [u64; 3],
+    pub race: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     // (keyed fingerprint, milliseconds before this control packet)
     pub tags: Vec<(u64, u16)>,
-    pub up: Batch,
+    // Outcome of the peer's last sample batch, in its send direction.
+    pub result: Batch,
     pub repair: Option<RepairPath>,
 }
 

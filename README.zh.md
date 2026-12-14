@@ -9,8 +9,7 @@ QUIC 客户端只向本机的一个 UDP 端口发包，QUIC 服务端始终看�
 
 ## 一条连接，三台中转
 
-假设 A、B 两条路径的时延接近，C 稍慢。xrelay 让 A、B 一起传输同一条连接的数据，
-同时让 C 保持认证，定期探测。
+假设客户端选中两组，A 发请求更快，B 回响应更快。C 保持预热，随时可以补包或接替故障路径。
 
 | 发生了什么 | xrelay 怎么处理 |
 | --- | --- |
@@ -27,9 +26,9 @@ QUIC 客户端只向本机的一个 UDP 端口发包，QUIC 服务端始终看�
 
 - **一台中转算一组。** 同一台机器的 IPv4、IPv6 和不同 UDP 源端口分别探测，每组挑一条主路。
 - **看上下行实际收包情况。** 两端用密钥为密文数据报计算指纹，再核对收发记录。即使探针正常，也能发现业务包丢失或迟到，无需解密 QUIC ACK。
-- **同时考虑质量和包长。** 选路参考往返时延、抖动、丢包和迟到情况。每个包只走能装下它的路径。评分小幅波动时保持原路。
-- **减少乱序。** 发送端用独立的加密顺序表标记包序。接收端遇到缺口时短暂等待，再交付后续包。
-- **限制补包开销。** 回执超时后可以跨组补发。QUIC v1 Initial 或短暂停顿后的首包可以立即走第二组。最快路径变化时，xrelay 可以在预算内提前补发在途包。
+- **上下行独立选路。** 两端各自比较能装下整包的路径，考虑单向时延、排队时间和交付情况。回程慢的路径仍可优先发请求。
+- **短突发抢发。** QUIC v1 Initial 或高时延路径上的短突发可立即走最多三组，接收端只保留先到的副本。
+- **持续传输分流。** 发送端按预计到达时间分配数据包，用独立的加密顺序表标记包序。接收端遇到缺口时短暂等待。回执超时后可以跨组补发。
 
 每台中转先认证客户端，再向 XDP 写入正反向转发表项。XDP 负责改写地址和端口。
 探针、调度表和回执走独立的加密控制包。端到端加密和载荷认证仍由 QUIC 负责。
@@ -92,4 +91,4 @@ sudo /opt/xrelay/xrelayctl health client
 - 如果应用需要接收内容完全相同的 UDP 数据报，在两端设置 `deduplicate: false`。这也会关闭补包。
 - 落地端重启会关闭上游 socket，已有连接可能需要重连。
 
-[从源码构建](docs/reference.md#service-setup-health-and-cleanup) · [选路规则](docs/reference.md#group-selection) · [补包机制](docs/reference.md#delayed-repair-copies) · [MTU](docs/reference.md#mtu) · [测试](docs/reference.md#verification) · [GPL-2.0-only](LICENSE)
+[从源码构建](docs/reference.md#service-setup-health-and-cleanup) · [选路规则](docs/reference.md#group-selection) · [补包机制](docs/reference.md#repair-copies) · [MTU](docs/reference.md#mtu) · [测试](docs/reference.md#verification) · [GPL-2.0-only](LICENSE)

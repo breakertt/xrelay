@@ -93,20 +93,17 @@ A challenger must improve its score by at least 15 percent for two seconds. Fail
 
 Scores use `RTT + 2 * deviation + 1000 * loss + late_ms + history_ms`, in milliseconds.
 The loss term uses the larger of the probe loss estimate and the recent business loss estimate.
-An additional group requires three successful probes and two seconds within all admission thresholds:
+With multiple permitted groups, duplicate suppression and repair support on all candidates, the client selects groups for measurement.
+Each additional group needs three successful baseline probes and must meet the payload requirements.
+Each sender then selects paths independently. A poor downlink does not exclude a fast uplink.
+
+Otherwise, an additional group requires three successful probes and two seconds within these thresholds:
 
 | Metric | Admission | Removal after two seconds |
 | --- | --- | --- |
 | Score | At most `best * 1.20 + 5 ms` | More than `best * 1.35 + 5 ms` |
 | RTT difference from best | At most 20 ms | More than 30 ms |
 | Loss estimate | At most 0.05 | More than 0.10 |
-
-On long paths, a slower round trip can include a faster return path.
-If the best path has at least 150 ms RTT, the client can admit a second path with a larger RTT difference.
-This requires multiple permitted groups, duplicate suppression and repair support on all candidates.
-The RTT limits then increase to 125 ms for admission and 160 ms for removal.
-The score limits increase to `best * 1.70 + 5 ms` and `best * 1.95 + 5 ms`, respectively.
-The loss limits and hold times stay the same.
 
 Three missed baseline health probes remove a lane immediately. A group without a usable lane leaves immediately.
 When no group meets the admission thresholds, the best usable group provides the initial fallback.
@@ -166,7 +163,10 @@ Reordering can cause a missing sample. The counts do not measure exact network l
 The client health file shows `[samples, missing]` for `up` and `down` on each lane with samples.
 
 Each direction needs at least two missing samples to raise the loss estimate.
-The denominator is at least four. The worse direction determines the penalty.
+The denominator is at least four. The worse direction determines the lane score within a group.
+The Pong returns the uplink result. The next probe carries the downlink result to the landing.
+Each sender applies only the result for its own direction.
+If a path has a penalty of at least 100 ms, the sender prefers any fitting path below that threshold.
 `late_ms` measures excess delay relative to the control packet from the same direction.
 The calculation compares local time intervals and requires no clock synchronization.
 After ten seconds without an update, the immediate penalty expires.
@@ -182,10 +182,13 @@ Switching groups does not send extra copies through the previous primary.
 
 With duplicate suppression and multiple active groups, each endpoint sends a timing probe on each primary lane.
 The interval is 120 ms at startup and during traffic. After four rounds, idle paths use 900 ms.
-The receiver compares probes from the same round. The difference cancels a constant clock offset between the endpoints.
+The receiver uses one probe as a time reference for all paths. This cancels a constant clock offset between the endpoints.
+Each path can return feedback for all paths. A sample expires after three seconds.
 The sender estimates the queue time from packet sizes and the arrival intervals of large datagrams.
 These intervals do not measure spare capacity on a shared link.
-Without fresh feedback from all active paths, the sender uses round-robin.
+The sender prefers fresh samples within each health class. Without fresh samples, it rotates across paths in the best available class.
+In the health file, `selected_groups` lists candidates. Each `outbound` entry shows the group, relative `delay_ms`, `penalty_ms` and original packet count.
+The count resets with the schedule. A negative delay means that the path beats the reference.
 
 An encrypted table carries up to 64 keyed fingerprints and the original path of each datagram.
 Each fingerprint uses four bytes. The table uses three bits per path selection before serialization.
@@ -194,6 +197,8 @@ The receiver uses the fingerprints only for order. It checks the full datagram f
 
 The receiver waits up to 8 ms for a missing table, or 88 ms with more than two queued packets.
 For a gap in a known sequence, it normally waits up to 88 ms.
+The sender marks a burst's first datagram only in a single-packet batch.
+If all tables are available, a marked datagram can skip up to four missing marked datagrams.
 If later originals arrive on each missing path, it can skip the gap after 8 ms.
 For up to two queued packets, a missing table can also shorten a gap of one or two positions to 8 ms.
 The receiver checks these deadlines on each pass through the event loop.
@@ -212,12 +217,14 @@ An encrypted receipt uses at most 228 bytes. Each binding has an independent rec
 The receiver accepts each of the last 64 receipt sequence numbers once, in any order.
 Receipts confirm arrival at the relay endpoint. They do not confirm application processing or renew a binding.
 
-Each session tracks up to 16 original datagrams per direction per second, with at most 16 outstanding.
+Each session tracks at most 32 originals per direction per second, with at most 32 outstanding.
+Only the first 16 slots can hold ordinary repairs. Immediate copies can use any slot.
 The first timeout uses the RTT plus the largest of four times the deviation, 25 percent of RTT and 30 ms.
-Timeouts range from 60 to 650 ms. A client QUIC v1 Initial can use a second group immediately.
-After a pause of at least 4 ms, the sender can also copy the first datagram immediately on high-delay paths.
-These extra burst copies have a payload budget of five percent. The same tracking limits apply.
-If no receipt arrives, the sender can try a third group after the second path's timeout.
+Timeouts range from 60 to 650 ms. A client QUIC v1 Initial can use up to two extra groups immediately.
+After a pause of at least 30 ms, the first four datagrams can also use this mode.
+The entire batch must fit within those four positions. The first path must have a repair timeout of at least 100 ms.
+One immediate copy can test the fastest path for recovery while a penalty keeps originals on a different path.
+If no receipt arrives after two timeouts, an ordinary repair can use a third group.
 Each datagram expires after 1.4 seconds. The sender skips datagrams that already have an overlap copy.
 
 When the fastest path changes, each sender examines up to 256 recent datagrams.

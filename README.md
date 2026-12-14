@@ -12,8 +12,8 @@ The relays forward the original ciphertext **without adding a header**.
 
 ## One connection, three relays
 
-Suppose A and B have similar delays. C takes longer, so xrelay keeps it
-authenticated and ready. Both ends can use A and B for the same transfer.
+Suppose the client selects two groups. A carries requests faster and B carries
+replies faster. C stays ready for repairs and failover.
 
 | Event | What xrelay does |
 | --- | --- |
@@ -31,9 +31,9 @@ changes. The packet numbers in the example illustrate send order only.
 
 - **One group per relay host.** xrelay probes IPv4, IPv6, and different UDP source ports separately. It picks a primary path within each group.
 - **Actual delivery in both directions.** The endpoints compare keyed fingerprints of encrypted datagrams. They can detect loss or delay even while probes succeed. They never need to read QUIC ACKs.
-- **Path quality and packet size.** xrelay compares RTT, jitter, loss, and late arrivals. Only paths that fit the whole datagram can carry it. Small score changes do not trigger a switch.
-- **Packet order.** Separate encrypted tables describe the send order. The receiver waits briefly for gaps to close before it delivers later packets.
-- **Limited repair traffic.** An overdue receipt can trigger a copy through another group. A QUIC v1 Initial or the first packet after a pause can use a second group immediately. When the fastest path changes, xrelay can copy packets still in transit.
+- **Independent paths in each direction.** Each sender compares delay, queue time and delivery on paths that fit the datagram. A slow return path can still carry fast requests.
+- **Short bursts.** A QUIC v1 Initial or a short burst on a high-delay path can use up to three groups immediately. The receiver keeps the first copy.
+- **Bulk transfers.** The sender distributes packets by estimated arrival time. An encrypted table describes the send order. The receiver waits briefly for gaps. Missing receipts can trigger repairs through another group.
 
 Each relay authenticates the client before it installs two forwarding entries
 in XDP. XDP rewrites addresses and ports in both directions. Separate encrypted
@@ -102,4 +102,4 @@ sudo /opt/xrelay/xrelayctl health client
 - If an application needs identical UDP datagrams, set `deduplicate` to `false` at both ends. This also disables repair.
 - A landing restart closes the upstream sockets. Existing connections can require a reconnect.
 
-[Build from source](docs/reference.md#service-setup-health-and-cleanup) · [Selection rules](docs/reference.md#group-selection) · [Loss recovery](docs/reference.md#delayed-repair-copies) · [MTU](docs/reference.md#mtu) · [Tests](docs/reference.md#verification) · [GPL-2.0-only](LICENSE)
+[Build from source](docs/reference.md#service-setup-health-and-cleanup) · [Selection rules](docs/reference.md#group-selection) · [Loss recovery](docs/reference.md#repair-copies) · [MTU](docs/reference.md#mtu) · [Tests](docs/reference.md#verification) · [GPL-2.0-only](LICENSE)

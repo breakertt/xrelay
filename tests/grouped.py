@@ -268,20 +268,29 @@ class Grouped(unittest.TestCase):
         for i in range(24):
             self.app.sendto(b'g:sample:' + bytes([i]), self.local)
             time.sleep(.005)
-        self.wait(lambda: [r[0] for r in self.selected()['groups']] == [1], 4)
+        def probes():
+            return [e for e in self.events() if e.get('session') == sid and e.get('event') == 'probe']
+
+        self.wait(lambda: any(e['data_loss'] >= .25 for e in probes()), 4)
+        bad = next(e for e in probes() if e['data_loss'] >= .25)
+        # The landing receives the downlink result in the next probe.
+        if direction == 'down':
+            def reported():
+                events = probes()
+                return any(e['lane'] == bad['lane'] for e in events[events.index(bad)+1:])
+            self.wait(reported, 3)
         elapsed = time.monotonic() - start
-        bad = [e for e in self.events() if e.get('session') == sid and
-               e.get('event') == 'probe' and e.get('data_loss', 0) >= .25]
-        self.assertTrue(bad)
-        self.assertEqual(bad[-1]['loss'], 0)
-        self.assertGreaterEqual(bad[-1]['delivery'][int(direction == 'down')][1], 2)
+        self.assertEqual(bad['loss'], 0)
+        self.assertGreaterEqual(bad['delivery'][int(direction == 'down')][1], 2)
         self.drain(self.app)
         self.exchange(10, b'after')
-        for r in self.relays:
-            # The old primary must not get unconditional copies after a switch.
-            expected = 0 if r is self.relays[0] else 10
-            self.assertEqual(sum(p.startswith(b'g:after') for p in r.business['up']), expected)
-            self.assertEqual(sum(p.startswith(b'g:after') for p in r.business['down']), expected)
+        self.assertEqual(len(self.selected()['groups']), 2)
+        def counts(d):
+            return [sum(p.startswith(b'g:after') for p in r.business[d]) for r in self.relays]
+
+        self.assertEqual(counts(direction), [0, 10])
+        other = 'down' if direction == 'up' else 'up'
+        self.assertEqual(sum(counts(other)), 10)
         print(json.dumps(dict(case='business-only-loss', direction=direction,
                               seconds=elapsed, recovered=10)))
 

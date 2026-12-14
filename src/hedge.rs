@@ -115,7 +115,7 @@ struct Pending {
 }
 
 /// One queue per direction per session. Protect short bursts, not bulk
-/// transfers. At most 16 originals/s, 16 outstanding, two copies each.
+/// transfers. Each original can use at most two extra groups.
 #[derive(Default)]
 pub struct Hedge {
     sid: SessionId,
@@ -124,7 +124,7 @@ pub struct Hedge {
     generation: u64,
     sequence: u64,
     last: Option<Instant>,
-    credit: usize,
+    burst: usize,
     monitor: bool,
     pending: Vec<Pending>,
     budget: Budget,
@@ -203,36 +203,52 @@ impl Hedge {
             self.sequence = 0;
         }
         let mut table = Vec::new();
+        let mut race = false;
         if self.monitor {
             schedule.handoff(lanes, codec, self.sid, server, now, stats)?;
-            if let Some(head) = self
-                .staged
-                .first()
-                .filter(|_| schedule.routes.len() > 1 || !lanes.backups().is_empty())
-            {
-                let mut index = Index::new(self.sid, schedule.generation, self.sequence + 1);
-                for p in &self.staged {
-                    let path = schedule
-                        .position(p.lane)
-                        .or_else(|| {
-                            schedule
-                                .routes
-                                .iter()
-                                .position(|r| schedule.overlap(r.0, now) == Some(p.lane))
-                        })
-                        .unwrap();
-                    index.push(path, &p.data);
+            if let Some(head) = self.staged.first() {
+                if self
+                    .last
+                    .replace(now)
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(30))
+                {
+                    self.burst = 0;
                 }
-                self.sequence += self.staged.len() as u64;
-                table = codec.index(&index, server)?;
-                let other = self.staged.iter().find(|p| p.lane != head.lane);
-                for lane in std::iter::once(head.lane).chain(other.map(|p| p.lane)) {
-                    let _ = stats.control(
-                        lanes
-                            .transmit(lane, &table, now, false)
-                            .map(|_| table.len()),
-                    );
-                    schedule.charge(lane, now, table.len());
+                self.burst = self.burst.saturating_add(self.staged.len());
+                if self.burst <= 4 {
+                    race = lanes
+                        .backups()
+                        .iter()
+                        .any(|p| p.id == head.lane && p.plan.wait_ms >= 100);
+                }
+                if schedule.routes.len() > 1 || !lanes.backups().is_empty() {
+                    let mut index = Index::new(self.sid, schedule.generation, self.sequence + 1);
+                    // Keep the original order within a burst. Only standalone
+                    // exchanges can skip another standalone exchange.
+                    index.race = race && self.burst == 1;
+                    for p in &self.staged {
+                        let path = schedule
+                            .position(p.lane)
+                            .or_else(|| {
+                                schedule
+                                    .routes
+                                    .iter()
+                                    .position(|r| schedule.overlap(r.0, now) == Some(p.lane))
+                            })
+                            .unwrap();
+                        index.push(path, &p.data);
+                    }
+                    self.sequence += self.staged.len() as u64;
+                    table = codec.index(&index, server)?;
+                    let other = self.staged.iter().find(|p| p.lane != head.lane);
+                    for lane in std::iter::once(head.lane).chain(other.map(|p| p.lane)) {
+                        let _ = stats.control(
+                            lanes
+                                .transmit(lane, &table, now, false)
+                                .map(|_| table.len()),
+                        );
+                        schedule.charge(lane, now, table.len());
+                    }
                 }
             }
         }
@@ -242,36 +258,37 @@ impl Hedge {
             let data = &p.data[..];
             let overlap = p.copy;
             let first = p.lane;
-            let idle = self
-                .last
-                .replace(now)
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(4));
-            self.credit = (self.credit + data.len()).min(32 * 1024);
             for id in std::iter::once(first).chain(overlap) {
                 let result = lanes.transmit(id, data, now, self.monitor);
                 stats.sent(result.is_ok(), data.len());
                 if let (None, Ok(Some((path, hash)))) = (overlap, result) {
-                    let early = idle && self.credit >= 20 * data.len() && path.plan.wait_ms >= 100;
-                    if early {
-                        self.credit -= 20 * data.len();
-                    }
-                    self.track(path, hash, data, &table, now, p.initial || early);
+                    self.track(path, hash, data, &table, now, p.initial || race);
                 }
             }
-            if self.monitor && schedule.routes.len() > 1 && overlap.is_none() {
+            if self.monitor && !race && schedule.routes.len() > 1 && overlap.is_none() {
                 schedule.remember(base + 1 + i as u64, first, p.data);
             }
         }
         self.staged = batch;
         if self.monitor {
+            self.repair(lanes, schedule, now, stats);
             schedule.probe(lanes, codec, self.sid, server, now, stats)?;
         }
         Ok(())
     }
 
-    pub fn repair(&mut self, lanes: &mut impl Paths, now: Instant, stats: &mut Counters) {
+    fn repair(
+        &mut self,
+        lanes: &mut impl Paths,
+        schedule: &mut ScheduleState,
+        now: Instant,
+        stats: &mut Counters,
+    ) {
         if self.due(now) {
-            self.retry(now, &lanes.backups(), stats, |id, p, stats| {
+            let mut paths = lanes.backups();
+            paths.sort_by_key(|p| (schedule.repair_cost(p.id, now, p.plan.cost), p.id));
+            let recovery = schedule.recovery_lane(now);
+            self.retry(now, &paths, recovery, stats, |id, p, stats| {
                 // The copy can beat the original table. Reuse its authenticated
                 // generation, sequence and path, even across a schedule change.
                 if !p.table.is_empty() {
@@ -282,6 +299,7 @@ impl Hedge {
                     );
                 }
                 let (_, tag) = lanes.transmit(id, &p.data, now, true).ok()??;
+                schedule.charge(id, now, p.data.len() + p.table.len() + 42);
                 Some(tag)
             });
         }
@@ -296,7 +314,7 @@ impl Hedge {
         now: Instant,
         initial: bool,
     ) {
-        if self.pending.len() >= 16 || !self.budget.take(now, 16) {
+        if self.pending.len() >= 32 || !self.budget.take(now, if initial { 32 } else { 16 }) {
             return;
         }
         self.pending.push(Pending {
@@ -329,6 +347,7 @@ impl Hedge {
         &mut self,
         now: Instant,
         paths: &[Path],
+        recovery: Option<u64>,
         stats: &mut Counters,
         mut send: impl FnMut(u64, &Pending, &mut Counters) -> Option<u64>,
     ) {
@@ -339,25 +358,33 @@ impl Hedge {
             if now < p.due {
                 return true;
             }
-            let Some(path) = paths
-                .iter()
-                .filter(|l| p.groups & (1 << l.plan.group) == 0 && p.data.len() <= l.ceiling)
-                .min_by_key(|l| (l.plan.cost, l.id))
-            else {
-                return false;
-            };
-            p.groups |= 1 << path.plan.group;
-            let hash = send(path.id, p, stats);
-            stats.sent(hash.is_some(), p.data.len());
-            if let Some(hash) = hash {
-                stats.early_copies += u64::from(p.immediate);
-                stats.repairs += 1;
-                stats.repair_bytes += p.data.len() as u64;
-                p.backup = Some((path.id, hash));
-            }
+            let race = p.immediate;
             p.immediate = false;
-            p.due = now + path.plan.wait();
-            p.groups.count_ones() < 3
+            let test = recovery
+                .filter(|_| race)
+                .and_then(|id| paths.iter().find(|p| p.id == id));
+            for path in test.into_iter().chain(paths) {
+                if p.groups & (1 << path.plan.group) != 0 || p.data.len() > path.ceiling {
+                    continue;
+                }
+                p.groups |= 1 << path.plan.group;
+                let hash = send(path.id, p, stats);
+                stats.sent(hash.is_some(), p.data.len());
+                if let Some(hash) = hash {
+                    stats.early_copies += u64::from(race);
+                    stats.repairs += 1;
+                    stats.repair_bytes += p.data.len() as u64;
+                    p.backup = Some((path.id, hash));
+                }
+                p.due = now + path.plan.wait();
+                if p.groups.count_ones() >= 3 {
+                    return false;
+                }
+                if !race {
+                    return true;
+                }
+            }
+            p.due > now
         });
     }
 }
@@ -459,6 +486,7 @@ mod tests {
         h.retry(
             now + Duration::from_millis(200),
             &[path(2, 1)],
+            None,
             &mut stats,
             |id, p, _| {
                 assert_eq!((id, p.data.as_slice()), (2, &[1u8][..]));
@@ -513,7 +541,6 @@ mod tests {
         assert!(tx.forward(&mut paths, &mut schedule, b"second", now, false));
         tx.flush(&mut paths, &mut schedule, &codec, false, now, &mut stats)
             .unwrap();
-        tx.repair(&mut paths, now, &mut stats);
         // Only the repair path and the second original arrive.
         let mut delivered = vec![];
         for (id, data) in paths
@@ -549,6 +576,7 @@ mod tests {
             h.retry(
                 now + Duration::from_millis(ms),
                 &paths,
+                Some(6),
                 &mut stats,
                 |id, _, _| {
                     sent.push((ms, id));
@@ -556,12 +584,18 @@ mod tests {
                 },
             );
         }
-        assert_eq!(sent, [(0, 4), (200, 5)]);
+        assert_eq!(sent, [(0, 6), (0, 4)]);
         for i in 0..64 {
             h.track(path(1, 0), i.into(), &[i], &[], now, false);
         }
         assert_eq!(h.pending.len(), 15);
-        h.retry(now + SECOND * 2, &paths, &mut stats, |_, _, _| panic!());
+        h.retry(
+            now + SECOND * 2,
+            &paths,
+            None,
+            &mut stats,
+            |_, _, _| panic!(),
+        );
         assert!(h.pending.is_empty());
     }
 }

@@ -1,10 +1,10 @@
-//! Estimate each direction separately. A probe round shares a sequence number
-//! across paths. Subtracting two transit times cancels the hosts' clock offset.
+//! Estimate each direction against one clock offset per schedule. Independent
+//! samples keep working even if one of the paths stops returning probes.
 use crate::{
     hedge::Paths,
     net::Counters,
     policy::ScheduleState,
-    protocol::{Codec, Index, SessionId, Timing},
+    protocol::{Batch, Codec, Index, SessionId, Timing},
 };
 use std::{
     collections::VecDeque,
@@ -13,7 +13,7 @@ use std::{
 
 #[derive(Default)]
 struct Path {
-    arrivals: [(u64, i64); 16],
+    received: u64,
     samples: [i16; 3],
     count: usize,
     report: u64,
@@ -27,9 +27,26 @@ struct Path {
     delay: i16,
     mbps: u8,
     finish: Option<Instant>,
+    penalty: Option<(Instant, i16)>,
+    originals: u64,
 }
 
 impl Path {
+    fn fresh(&self, now: Instant) -> bool {
+        self.updated
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+    }
+
+    fn penalty(&self, now: Instant) -> i16 {
+        self.penalty
+            .filter(|(at, _)| now.duration_since(*at) < Duration::from_secs(10))
+            .map_or(0, |(_, cost)| cost)
+    }
+
+    fn cost(&self, now: Instant) -> i16 {
+        self.delay + self.penalty(now)
+    }
+
     fn end(&self, now: Instant, len: usize) -> Instant {
         let rate = if self.mbps == 0 { 20 } else { self.mbps };
         self.finish.unwrap_or(now).max(now)
@@ -37,7 +54,7 @@ impl Path {
     }
 
     fn eta(&self, now: Instant, len: usize) -> i64 {
-        self.end(now, len).duration_since(now).as_micros() as i64 + i64::from(self.delay) * 1000
+        self.end(now, len).duration_since(now).as_micros() as i64 + i64::from(self.cost(now)) * 1000
     }
 
     fn observe(&mut self, seq: u64, us: i64) {
@@ -81,6 +98,7 @@ impl Path {
 #[derive(Default)]
 pub struct Estimator {
     start: Option<Instant>,
+    origin: Option<(i64, Instant)>,
     next: Option<Instant>,
     seq: u64,
     paths: Vec<Path>,
@@ -105,16 +123,65 @@ impl Estimator {
         }
     }
 
-    fn fresh(&self, now: Instant) -> bool {
-        self.paths.len() > 1
-            && self.paths.iter().all(|p| {
-                p.updated
-                    .is_some_and(|at| now.duration_since(at) < Duration::from_secs(3))
-            })
+    fn best(&self, now: Instant) -> Option<usize> {
+        (0..self.paths.len())
+            .filter(|&i| self.paths[i].fresh(now))
+            .min_by_key(|&i| self.paths[i].cost(now))
     }
 }
 
 impl ScheduleState {
+    pub fn feedback(&mut self, lane: u64, batch: Batch, now: Instant) {
+        let Some(i) = self.position(lane) else { return };
+        let p = &mut self.timing.paths[i];
+        if batch.missed >= 2 {
+            let loss = 1000 * i32::from(batch.missed) / i32::from(batch.sent.max(4));
+            p.penalty = Some((now, loss.min(1000) as i16));
+        } else if batch.sent >= 4 || (batch.sent >= 2 && batch.missed == 0) {
+            // Small differences relative to a probe usually reflect the queue
+            // already in ETA. Do not charge that queue twice.
+            let late = batch.late_ms.saturating_sub(30).min(500);
+            p.penalty = Some((now, late as i16));
+        }
+    }
+
+    // Let a speculative copy test the fastest direction after a delivery
+    // failure. A successful sample can then clear the penalty before expiry.
+    pub fn recovery_lane(&self, now: Instant) -> Option<u64> {
+        let (route, path) = self
+            .routes
+            .iter()
+            .zip(&self.timing.paths)
+            .filter(|(_, p)| p.fresh(now))
+            .min_by_key(|(_, p)| p.delay)?;
+        (path.penalty(now) > 0).then_some(route.1)
+    }
+
+    pub fn health(&self, now: Instant) -> Vec<serde_json::Value> {
+        self.routes
+            .iter()
+            .zip(&self.timing.paths)
+            .map(|(&(group, _), p)| {
+                serde_json::json!({
+                    "group":group, "originals":p.originals,
+                    "delay_ms":p.fresh(now).then_some(p.delay), "penalty_ms":p.penalty(now)
+                })
+            })
+            .collect()
+    }
+
+    pub fn repair_cost(&self, lane: u64, now: Instant, fallback: u16) -> i32 {
+        let Some(i) = self.position(lane) else {
+            return 2000 + i32::from(fallback);
+        };
+        let p = &self.timing.paths[i];
+        if p.fresh(now) {
+            i32::from(p.cost(now))
+        } else {
+            1000 + i32::from(fallback) + i32::from(p.penalty(now))
+        }
+    }
+
     pub fn remember(&mut self, seq: u64, lane: u64, data: Box<[u8]>) {
         let Some(path) = self.position(lane) else {
             return;
@@ -150,14 +217,11 @@ impl ScheduleState {
         stats: &mut Counters,
     ) -> anyhow::Result<()> {
         let t = &mut self.timing;
-        if !t.fresh(now) {
+        let Some(best) = t.best(now) else {
             t.fastest = None;
             t.flight.clear();
             return Ok(());
-        }
-        let best = (0..t.paths.len())
-            .min_by_key(|&i| t.paths[i].delay)
-            .unwrap();
+        };
         let Some(old) = t.fastest.replace(best) else {
             return Ok(());
         };
@@ -238,21 +302,27 @@ impl ScheduleState {
         now: Instant,
     ) -> (u64, Option<u64>) {
         let mut selected = live[cursor % live.len()];
-        if self.timing.fresh(now) {
-            let eta = |lane| {
-                self.position(lane)
-                    .map(|i| self.timing.paths[i].eta(now, len))
-            };
-            if let Some(mut best) = eta(selected.0) {
-                for &route in live {
-                    if let Some(arrival) = eta(route.0) {
-                        if arrival < best {
-                            selected = route;
-                            best = arrival;
-                        }
-                    }
-                }
+        // The rotating start breaks equal-cost ties. A stale or impaired
+        // direction can still carry probes and serve as a last resort.
+        let mut best = None;
+        for offset in 0..live.len() {
+            let route = live[(cursor % live.len() + offset) % live.len()];
+            let rank = self.position(route.0).map_or((false, true, 0), |i| {
+                let p = &self.timing.paths[i];
+                let fresh = p.fresh(now);
+                (
+                    p.penalty(now) >= 100,
+                    !fresh,
+                    if fresh { p.eta(now, len) } else { 0 },
+                )
+            });
+            if best.is_none_or(|b| rank < b) {
+                selected = route;
+                best = Some(rank);
             }
+        }
+        if let Some(i) = self.position(selected.0) {
+            self.timing.paths[i].originals += 1;
         }
         self.charge(selected.0, now, len);
         selected
@@ -326,13 +396,29 @@ impl ScheduleState {
             return;
         }
         let t = &mut self.timing;
-        let slot = m.seq as usize % 16;
-        if t.paths[i].arrivals[slot].0 >= m.seq {
+        if t.paths[i].received >= m.seq {
             return;
         }
-        t.paths[i].arrivals[slot] = (m.seq, arrival.saturating_sub(m.sent_us));
+        t.paths[i].received = m.seq;
+        let transit = arrival.saturating_sub(m.sent_us);
+        // All lanes share the sender's clock origin. A clock step that
+        // invalidates every sample starts a new baseline after expiry.
+        if t.origin
+            .is_none_or(|(_, at)| now.duration_since(at) >= Duration::from_secs(3))
+        {
+            t.origin = Some((transit, now));
+            for p in &mut t.paths {
+                p.count = 0;
+                p.report = 0;
+            }
+        }
+        let (origin, last) = t.origin.as_mut().unwrap();
+        let delta = transit.saturating_sub(*origin);
+        if delta.unsigned_abs() < 500_000 {
+            *last = now;
+            t.paths[i].observe(m.seq, delta);
+        }
         stats.control_in += 1;
-        let (seq, reference) = t.paths[0].arrivals[slot];
         for (p, (report, delta, rate)) in t.paths.iter_mut().zip(m.feedback) {
             if report > p.applied && report <= t.seq && delta.unsigned_abs() < 500 {
                 p.applied = report;
@@ -342,10 +428,6 @@ impl ScheduleState {
                     p.mbps = rate;
                 }
                 stats.timing_samples += 1;
-            }
-            let (other, offset) = p.arrivals[slot];
-            if seq == m.seq && other == seq {
-                p.observe(seq, offset.saturating_sub(reference));
             }
         }
     }
@@ -375,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn paired_samples_cancel_clock_offset_and_reject_replay() {
+    fn independent_samples_cancel_clock_offset_and_reject_replay() {
         let now = Instant::now();
         for offset in [0, 3_600_000_000i64] {
             let mut s = state(now);
@@ -385,14 +467,59 @@ mod tests {
             }
             assert_eq!(
                 s.timing.paths.iter().map(|p| p.delta).collect::<Vec<_>>(),
-                [0, -50, -20]
+                [50, 0, 30]
             );
             assert_eq!(stats.timing_samples, 3);
             assert_eq!(s.targets(now, 1200, |_| Some(1400)), Some((4, None)));
             assert!(s.apply(2, &vec![(2, 4), (7, 3)], now));
             s.observe(message(4), SID, 4, 1000, now, &mut stats);
-            assert!(!s.timing.fresh(now));
+            assert!(s.timing.best(now).is_none());
         }
+    }
+
+    #[test]
+    fn one_direction_can_fail_without_losing_the_other_or_waiting_for_every_lane() {
+        let now = Instant::now();
+        let mut up = state(now);
+        let mut down = state(now);
+        for s in [&mut up, &mut down] {
+            // No timing samples on the first lane. The other two can still
+            // rank each other, even if their feedback returns via lane 9.
+            let mut m = message(9);
+            m.feedback[0] = (0, 0, 0);
+            s.observe(m, SID, 9, 1000, now, &mut Counters::default());
+        }
+        down.feedback(
+            4,
+            Batch {
+                sent: 10,
+                missed: 5,
+                late_ms: 0,
+            },
+            now,
+        );
+        for _ in 0..8 {
+            assert_eq!(up.targets(now, 100, |_| Some(1400)), Some((4, None)));
+            assert_eq!(down.targets(now, 100, |_| Some(1400)), Some((9, None)));
+        }
+        assert_eq!(down.recovery_lane(now), Some(4));
+        assert_eq!(up.recovery_lane(now), None);
+        // Do not drop a large datagram if only the impaired path fits.
+        assert_eq!(
+            down.targets(now, 1400, |id| (id == 4).then_some(1400)),
+            Some((4, None))
+        );
+        down.feedback(
+            4,
+            Batch {
+                sent: 2,
+                missed: 0,
+                late_ms: 0,
+            },
+            now,
+        );
+        assert_eq!(down.targets(now, 100, |_| Some(1400)), Some((4, None)));
+        assert_eq!(down.recovery_lane(now), None);
     }
 
     #[test]

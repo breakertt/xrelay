@@ -197,17 +197,13 @@ impl Group {
         } else {
             (0.05, 20.0, 1.20)
         };
-        // A longer RTT can hide a faster return path. Only relax admission
-        // when the endpoints can measure direction and restore packet order.
-        let (skew, factor) = if timed && best.rtt_ms >= 150.0 {
-            if self.admitted {
-                (160., 1.95)
-            } else {
-                (125., 1.7)
-            }
-        } else {
-            (skew, factor)
-        };
+        // Timed routes form a measurement set. Each sender admits its own
+        // direction, so a bad return path must not suppress the outbound one.
+        if timed {
+            self.changing_since = None;
+            self.admitted = true;
+            return None;
+        }
         let reason = if m.effective_loss() > loss {
             Some("loss")
         } else if (m.rtt_ms - best.rtt_ms).abs() > skew {
@@ -558,10 +554,11 @@ mod tests {
         assert_eq!(p.choose(&c, 1, now + Duration::from_secs(3)).len(), 1);
     }
     #[test]
-    fn only_timed_multipath_admits_a_long_rtt_complement() {
+    fn timed_routes_keep_asymmetric_candidates_for_measurement() {
         let a = metrics(205.);
         let b = metrics(320.);
-        let c = metrics(400.);
+        let mut c = metrics(400.);
+        c.data_loss = 1.;
         let candidates = [sample(0, 1, &a), sample(1, 2, &b), sample(2, 3, &c)];
         let now = Instant::now();
         for timed in [false, true] {
@@ -571,7 +568,7 @@ mod tests {
             };
             p.choose(&candidates, 3, now);
             let actual = p.choose(&candidates, 3, now + Duration::from_secs(2));
-            assert_eq!(actual.len(), if timed { 2 } else { 1 });
+            assert_eq!(actual.len(), if timed { 3 } else { 1 });
         }
     }
 

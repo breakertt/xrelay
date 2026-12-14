@@ -23,6 +23,7 @@ pub struct Delivery {
     sent: VecDeque<(Instant, u64)>,
     received: VecDeque<(Instant, u64)>,
     evicted: Option<Instant>,
+    down: Option<(Instant, Batch)>,
 }
 
 pub fn tag(token: &[u8; 16], data: &[u8]) -> u64 {
@@ -79,7 +80,15 @@ impl Delivery {
     }
 
     pub fn report(&mut self, now: Instant, request: Option<&Report>) -> Report {
-        let up = request.map_or_else(Batch::default, |r| self.measure(r, now));
+        let result = match request {
+            Some(r) => self.measure(r, now),
+            None => self
+                .down
+                .take()
+                .filter(|(at, _)| now.duration_since(*at) < MAX_AGE)
+                .map(|(_, b)| b)
+                .unwrap_or_default(),
+        };
         // Do not count the same sample twice, even if the control packet is lost.
         let end = self
             .sent
@@ -97,7 +106,11 @@ impl Delivery {
         let repair = request
             .and_then(|r| r.repair)
             .filter(|p| usize::from(p.group) < MAX_GROUPS);
-        Report { tags, up, repair }
+        Report {
+            tags,
+            result,
+            repair,
+        }
     }
 
     fn measure(&self, report: &Report, now: Instant) -> Batch {
@@ -127,13 +140,21 @@ impl Delivery {
         result
     }
 
-    pub fn feedback(&self, pong: &Report, now: Instant) -> (Batch, Batch) {
-        let up = pong.up;
-        let valid = up.missed <= up.sent && usize::from(up.sent) <= SAMPLES && up.late_ms <= 3000;
-        (
-            if valid { up } else { Batch::default() },
-            self.measure(pong, now),
-        )
+    pub fn feedback(&mut self, pong: &Report, now: Instant) -> (Batch, Batch) {
+        let down = self.measure(pong, now);
+        self.down = Some((now, down));
+        (pong.outcome(), down)
+    }
+}
+
+impl Report {
+    pub fn outcome(&self) -> Batch {
+        let b = self.result;
+        if b.missed <= b.sent && usize::from(b.sent) <= SAMPLES && b.late_ms <= 3000 {
+            b
+        } else {
+            Batch::default()
+        }
     }
 }
 
@@ -164,10 +185,13 @@ mod tests {
         let (up, down) = client.feedback(&pong, t + Duration::from_millis(260));
         assert_eq!((up.sent, up.missed, up.late_ms), (8, 2, 0));
         assert_eq!((down.sent, down.missed, down.late_ms), (8, 3, 40));
-        assert!(client
-            .report(t + Duration::from_secs(1), None)
-            .tags
-            .is_empty());
+        let next = client.report(t + Duration::from_secs(1), None);
+        assert!(next.tags.is_empty());
+        assert_eq!(next.outcome(), down);
+        assert_eq!(
+            client.report(t + Duration::from_secs(2), None).outcome(),
+            Batch::default()
+        );
         assert!(server
             .report(t + Duration::from_secs(1), None)
             .tags
@@ -209,7 +233,7 @@ mod tests {
                 wait_ms: 650,
                 cost: u16::MAX,
             }),
-            up: Batch {
+            result: Batch {
                 sent: 16,
                 missed: 12,
                 late_ms: 3000,

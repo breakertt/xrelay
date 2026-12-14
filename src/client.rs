@@ -344,10 +344,13 @@ impl Lane {
         config: &ClientConfig,
         now: Instant,
         membership: &mut Membership,
-    ) {
-        let Some(r) = &self.request else { return };
+    ) -> crate::protocol::Batch {
+        let mut outcome = crate::protocol::Batch::default();
+        let Some(r) = &self.request else {
+            return outcome;
+        };
         if m.seq != r.seq {
-            return;
+            return outcome;
         }
         if m.kind == Kind::Challenge {
             self.challenge(m, config, now);
@@ -374,6 +377,10 @@ impl Lane {
                 .filter(|p| Some(p.group) == self.repair_group(config));
             if let Some(report) = report {
                 let (up, down) = self.delivery.feedback(report, now);
+                outcome = up;
+                if down.missed >= 2 {
+                    self.next = self.next.min(now + Duration::from_millis(100));
+                }
                 self.metrics.feedback(up, down, now);
                 for (count, batch) in self.counts.iter_mut().zip([up, down]) {
                     count[0] += u64::from(batch.sent);
@@ -391,6 +398,7 @@ impl Lane {
                 serde_json::json!({"event":"probe","session":m.session,"lane":self.id,"size":size,"verified":self.mtu.verified,"rtt_ms":self.metrics.rtt_ms,"raw_rtt_ms":raw_rtt_ms,"loss":self.metrics.loss,"score":self.metrics.score(),"observed":self.observed,"delivery":self.counts,"data_loss":self.metrics.data_loss,"late_ms":self.metrics.late_ms}),
             );
         }
+        outcome
     }
 }
 struct SelectionRequest {
@@ -799,7 +807,6 @@ impl Session {
             now,
             stats,
         )?;
-        self.hedge.repair(&mut self.lanes, now, stats);
         Ok(())
     }
 
@@ -832,7 +839,8 @@ impl Session {
                     if !self.selection.response(lane, &m, config, now) {
                         let was_impaired = lane.metrics.impaired();
                         let previous = lane.mtu.verified;
-                        lane.response(&m, len, config, now, &mut self.membership);
+                        let up = lane.response(&m, len, config, now, &mut self.membership);
+                        self.selection.active.feedback(lane.id, up, now);
                         refresh |= !was_impaired
                             && lane.metrics.impaired()
                             && self.selection.active.lanes(now).any(|id| id == lane.id);
@@ -1088,6 +1096,7 @@ pub fn run(mut config: ClientConfig, codec: Codec) -> Result<()> {
             net::health(serde_json::json!({"role":"client", "counters":stats,
                 "sessions":sessions.iter().map(|s| serde_json::json!({
                     "selected_groups":s.selection.active.routes.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    "outbound":s.selection.active.health(Instant::now()),
                     "delivery":s.lanes.iter().filter(|l|l.counts != [[0;2];2]).map(|l|serde_json::json!({
                         "group":config.entry_groups[l.entry],"lane":l.id,"up":l.counts[0],"down":l.counts[1],
                         "data_loss":l.metrics.data_loss,"late_ms":l.metrics.late_ms

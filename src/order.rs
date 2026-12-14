@@ -28,6 +28,7 @@ impl Index {
             base,
             tags: vec![],
             routes: [0; 3],
+            race: false,
         }
     }
 
@@ -49,6 +50,7 @@ struct Packet {
     at: Instant,
     path: Option<usize>,
     data: Box<[u8]>,
+    race: bool,
 }
 
 #[derive(Default)]
@@ -56,7 +58,7 @@ pub struct Order {
     generation: u64,
     next: u64,
     tags: VecDeque<(Tag, u64)>,
-    expected: Vec<(u64, usize)>,
+    expected: Vec<(u64, usize, bool)>,
     progress: [u64; MAX_GROUPS],
     pending: VecDeque<(Tag, Packet)>,
     ready: BTreeMap<u64, Packet>,
@@ -79,12 +81,13 @@ impl Order {
         self.next = 1;
         self.tags.clear();
         self.progress.fill(0);
-        self.expected = vec![(0, 0); 2 * LIMIT];
+        self.expected = vec![(0, 0, false); 2 * LIMIT];
         true
     }
 
-    fn matched(&mut self, seq: u64, p: Packet) {
-        let (known, path) = self.expected[seq as usize % self.expected.len()];
+    fn matched(&mut self, seq: u64, mut p: Packet) {
+        let (known, path, race) = self.expected[seq as usize % self.expected.len()];
+        p.race = seq == known && race;
         if seq == known && p.path == Some(path) {
             self.progress[path] = self.progress[path].max(seq);
         }
@@ -107,7 +110,7 @@ impl Order {
             if slot.0 >= seq {
                 continue;
             }
-            *slot = (seq, m.path(i));
+            *slot = (seq, m.path(i), m.race);
             if let Some(j) = self.pending.iter().position(|&(h, _)| h == hash) {
                 let (_, p) = self.pending.remove(j).unwrap();
                 self.matched(seq, p);
@@ -133,6 +136,7 @@ impl Order {
             at: now,
             path: schedule.position(lane),
             data,
+            race: false,
         };
         if self.start(schedule.generation) {
             if let Some(i) = self.tags.iter().position(|&(h, _)| h == hash) {
@@ -180,14 +184,27 @@ impl Order {
         };
         let long = until(LONG);
         let short = until(SHORT);
-        while let Some((&seq, _)) = self.ready.first_key_value() {
+        while let Some((&seq, packet)) = self.ready.first_key_value() {
             if seq > self.next && !flush {
                 // A later original on the missing path is evidence of loss,
                 // but allow time for reordering within that path too.
-                if self.ready.len() <= LIMIT && seq > long && (seq > short || !self.can_skip(seq)) {
-                    break;
+                // Never jump a bulk gap just because a small datagram arrived.
+                let race = packet.race
+                    && self.pending.is_empty()
+                    && seq - self.next <= 4
+                    && (self.next..seq).all(|n| {
+                        let (known, _, sparse) = self.expected[n as usize % (2 * LIMIT)];
+                        known == n && sparse
+                    });
+                if !race {
+                    if self.ready.len() <= LIMIT
+                        && seq > long
+                        && (seq > short || !self.can_skip(seq))
+                    {
+                        break;
+                    }
+                    stats.order_timeouts += 1;
                 }
-                stats.order_timeouts += 1;
             }
             self.next = self.next.max(seq + 1);
             deliver(self.ready.pop_first().unwrap().1);
@@ -202,7 +219,7 @@ impl Order {
         // for a full bulk window. Never use packet size as a priority signal.
         let sparse = self.ready.len() <= 2 && self.pending.is_empty() && seq - self.next <= 2;
         (self.next..seq).all(|n| {
-            let (known, path) = self.expected[n as usize % (2 * LIMIT)];
+            let (known, path, _) = self.expected[n as usize % (2 * LIMIT)];
             if known == n {
                 self.progress[path] > n
             } else {
@@ -300,6 +317,30 @@ mod tests {
         assert!(drain(&mut o, &s, now + SHORT).is_empty());
         o.receive(&s, SID, 12, Box::new([1]), now + SHORT * 2);
         assert_eq!(drain(&mut o, &s, now + SHORT * 2), [1, 2]);
+    }
+
+    #[test]
+    fn standalone_races_skip_only_known_standalone_gaps() {
+        let s = schedule();
+        let now = Instant::now();
+        for sparse in [true, false] {
+            let mut o = Order::default();
+            for seq in 1..=2 {
+                let mut m = Index::new(SID, 1, seq);
+                m.race = seq == 2 || sparse;
+                m.push(0, &[seq as u8]);
+                o.index(m, SID, &s);
+            }
+            o.receive(&s, SID, 10, Box::new([2]), now);
+            let first = drain(&mut o, &s, now);
+            o.receive(&s, SID, 12, Box::new([1]), now + SHORT);
+            let next = drain(&mut o, &s, now + SHORT);
+            if sparse {
+                assert_eq!((first, next), (vec![2], vec![1]));
+            } else {
+                assert_eq!((first, next), (vec![], vec![1, 2]));
+            }
+        }
     }
 
     #[test]

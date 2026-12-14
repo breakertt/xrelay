@@ -326,6 +326,7 @@ impl Server {
         reply.observed = (m.pong == 0).then(|| tuple.1.to_string());
         reply.budget = size;
         if let Some(request) = m.delivery.as_ref().filter(|_| self.config.deduplicate) {
+            session.schedule.feedback(m.lane, request.outcome(), now);
             reply.delivery = Some(binding.delivery.report(now, Some(request)));
         }
         binding.delivery.receipts.path = reply.delivery.as_ref().and_then(|r| r.repair);
@@ -430,9 +431,6 @@ impl Server {
                     |p| net::send(&b.socket, p, b.tuple.1, b.tuple.2),
                 )?;
             }
-            session
-                .hedge
-                .repair(&mut session.bindings, now, &mut self.stats);
             for _ in 0..64 {
                 let Some(len) = self.stats.received(session.upstream.recv(&mut buffer)) else {
                     break;
@@ -488,6 +486,7 @@ pub fn run(config: ServerConfig, codec: Codec) -> Result<()> {
                 "active_lanes":s.tuples.len(),
                 "sessions":s.sessions.values().map(|session| serde_json::json!({
                     "selected_groups":session.schedule.routes.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    "outbound":session.schedule.health(Instant::now()),
                     "effective_mtu":session.schedule.routes.iter().map(|r| session.bindings.ceiling(r.1).unwrap_or(0)).min().unwrap_or(0)
                 })).collect::<Vec<_>>() }));
             net::log(
