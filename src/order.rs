@@ -56,11 +56,30 @@ struct Packet {
     race: bool,
 }
 
+type Recent = VecDeque<(Instant, Tag)>;
+
+fn remember(history: &mut Recent, now: Instant, hash: Tag) {
+    if history.len() == 32 {
+        history.pop_front();
+    }
+    history.push_back((now, hash));
+}
+
+fn expire(history: &mut Recent, now: Instant) {
+    while history
+        .front()
+        .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
+    {
+        history.pop_front();
+    }
+}
+
 #[derive(Default)]
 pub struct Order {
     generation: u64,
     // Retain a short history for copies that arrive after first delivery.
-    quiet: VecDeque<(Instant, Tag)>,
+    quiet: Recent,
+    delivered: Recent,
     next: u64,
     tags: VecDeque<(Tag, u64)>,
     expected: Vec<(u64, usize, bool)>,
@@ -86,6 +105,7 @@ impl Order {
         self.next = 1;
         self.tags.clear();
         self.quiet.clear();
+        self.delivered.clear();
         self.progress.fill(0);
         self.expected = vec![(0, 0, false); 2 * LIMIT];
         true
@@ -118,31 +138,31 @@ impl Order {
             }
             *slot = (seq, m.path(i), m.flags & Index::LEADER != 0);
             if m.flags & Index::NO_RECEIPT != 0 {
-                if self.quiet.len() == 32 {
-                    self.quiet.pop_front();
-                }
-                self.quiet.push_back((Instant::now(), hash));
+                remember(&mut self.quiet, Instant::now(), hash);
             }
             if let Some(j) = self.pending.iter().position(|&(h, _)| h == hash) {
                 let (_, p) = self.pending.remove(j).unwrap();
                 self.matched(seq, p);
-            } else {
-                if self.tags.len() == LIMIT {
-                    self.tags.pop_front();
-                }
-                self.tags.push_back((hash, seq));
+                continue;
             }
+            // A late table can identify data we already forwarded. Close
+            // only that exact gap, never a preceding missing sequence.
+            if seq == self.next {
+                if let Some(j) = self.delivered.iter().position(|&(_, h)| h == hash) {
+                    self.delivered.remove(j);
+                    self.next += 1;
+                    continue;
+                }
+            }
+            if self.tags.len() == LIMIT {
+                self.tags.pop_front();
+            }
+            self.tags.push_back((hash, seq));
         }
     }
 
     pub fn needs_receipt(&mut self, sid: &SessionId, data: &[u8], now: Instant) -> bool {
-        while self
-            .quiet
-            .front()
-            .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
-        {
-            self.quiet.pop_front();
-        }
+        expire(&mut self.quiet, now);
         if self.quiet.is_empty() {
             return true;
         }
@@ -183,12 +203,17 @@ impl Order {
         mut send: impl FnMut(&[u8]) -> std::io::Result<usize>,
     ) {
         let flush = self.generation != schedule.generation;
+        expire(&mut self.delivered, now);
         let mut deliver = |packet: Packet| match send(&packet.data) {
             Ok(n) => {
                 stats.data_in += 1;
                 stats.bytes_in += n as u64;
+                true
             }
-            Err(_) => stats.errors += 1,
+            Err(_) => {
+                stats.errors += 1;
+                false
+            }
         };
         let table_wait = if self.pending.len() + self.ready.len() > 2 {
             LONG
@@ -199,7 +224,11 @@ impl Order {
             flush || self.pending.len() > LIMIT || now.duration_since(p.at) >= table_wait
         }) {
             stats.order_timeouts += 1;
-            deliver(self.pending.pop_front().unwrap().1);
+            let (hash, packet) = self.pending.pop_front().unwrap();
+            let at = packet.at;
+            if deliver(packet) {
+                remember(&mut self.delivered, at, hash);
+            }
         }
         let expired = |p: &Packet, d| now.duration_since(p.at) >= d;
         let until = |d| {
@@ -387,6 +416,45 @@ mod tests {
                 assert_eq!((first, next), (vec![], vec![1, 2]));
             }
         }
+    }
+
+    #[test]
+    fn late_table_closes_only_the_gap_already_delivered() {
+        let s = schedule();
+        let now = Instant::now();
+        let mut o = Order::default();
+        o.receive(&s, SID, 10, Box::new([1]), now);
+        assert_eq!(drain(&mut o, &s, now + SHORT), [1]);
+
+        let mut late = Index::new(SID, 1, 1);
+        late.push(0, &[1]);
+        late.push(0, &[2]);
+        late.push(0, &[3]);
+        o.index(late, SID, &s);
+        let later = now + Duration::from_millis(36);
+        o.receive(&s, SID, 10, Box::new([3]), later);
+        assert!(drain(&mut o, &s, later).is_empty());
+        o.receive(&s, SID, 10, Box::new([2]), later);
+        assert_eq!(drain(&mut o, &s, later), [2, 3]);
+        assert!(drain(&mut o, &s, later + LONG).is_empty());
+    }
+
+    #[test]
+    fn failed_delivery_does_not_close_a_gap() {
+        let s = schedule();
+        let now = Instant::now();
+        let mut o = Order::default();
+        o.receive(&s, SID, 10, Box::new([1]), now);
+        o.drain(&s, now + SHORT, &mut Counters::default(), |_| {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
+        let mut late = Index::new(SID, 1, 1);
+        late.push(0, &[1]);
+        late.push(0, &[2]);
+        o.index(late, SID, &s);
+        o.receive(&s, SID, 10, Box::new([2]), now + LONG);
+        assert!(drain(&mut o, &s, now + LONG).is_empty());
+        assert_eq!(drain(&mut o, &s, now + LONG * 2), [2]);
     }
 
     #[test]
