@@ -105,7 +105,7 @@ Otherwise, an additional group requires three successful probes and two seconds 
 | RTT difference from best | At most 20 ms | More than 30 ms |
 | Loss estimate | At most 0.05 | More than 0.10 |
 
-Three missed baseline health probes remove a lane immediately. A group without a usable lane leaves immediately.
+Three missed baseline health probes immediately remove a lane from the send schedule. A group without a usable lane leaves immediately.
 When no group meets the admission thresholds, the best usable group provides the initial fallback.
 If only one group carries traffic, a replacement normally needs a 15 percent advantage for two seconds.
 The client normally keeps the current group for at least ten seconds. Business impairment removes this minimum.
@@ -470,7 +470,11 @@ Fragmented traffic cannot use its forwarding maps. The relay accepts UDP payload
 Existing TCP services and unrelated UDP ports, including 8443, retain their normal network path.
 
 Fresh relay authentication grants 60 seconds. Clients refresh after 30 seconds and stop using authorization after 55 seconds.
-Three missed landing probes restart relay authentication and landing qualification.
+After three missed baseline probes, the client requests a relay refresh unless one is in progress.
+The client still accepts return packets while both leases and the baseline MTU remain valid.
+These packets do not renew either lease.
+After `Ready`, the client probes the landing with the existing token.
+A new challenge clears the old binding. The client needs a fresh baseline Pong before it can send application data again.
 A confirmation retry can repeat `Ready` for ten seconds. It cannot extend a binding.
 The daemon sends `Ready` only after both BPF map entries exist.
 Encrypted Hello timestamps require client and relay clocks within ten seconds.

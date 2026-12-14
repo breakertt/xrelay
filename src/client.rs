@@ -186,12 +186,13 @@ impl Lane {
             relay: RelayClient::new(key, Instant::now()),
         })
     }
-    fn eligible(&self) -> bool {
-        let now = Instant::now();
+    fn can_receive(&self, now: Instant) -> bool {
         self.mtu.verified >= CONTROL_BUDGET
             && self.expires.is_some_and(|at| now < at)
-            && self.metrics.eligible()
             && self.relay.authorized(now)
+    }
+    fn eligible(&self) -> bool {
+        self.metrics.eligible() && self.can_receive(Instant::now())
     }
     fn repair_group(&self, config: &ClientConfig) -> Option<u8> {
         (config.deduplicate && config.max_active_groups != Some(1) && config.groups.len() > 1)
@@ -271,9 +272,12 @@ impl Lane {
             );
         } else if self.pong != 0 {
             self.metrics.timeout();
-            if self.metrics.misses >= 3 {
-                self.relay.restart(now);
-                self.reset([0; 16], now);
+            if self.metrics.misses >= 3 && self.metrics.samples > 0 {
+                // A lost round trip does not invalidate the return binding.
+                // Requalify sends from the baseline without extending either lease.
+                self.relay.refresh(now);
+                self.metrics.samples = 0;
+                self.mtu.verified = self.mtu.verified.min(CONTROL_BUDGET);
             }
         }
         self.request = None;
@@ -289,7 +293,11 @@ impl Lane {
         stats: &mut Counters,
     ) {
         self.expire_request(now);
-        if self.request.is_some() || now < self.next {
+        // A new relay mapping cannot carry a recovery probe until Ready.
+        if self.request.is_some()
+            || now < self.next
+            || (self.metrics.misses >= 3 && self.relay.refreshing())
+        {
             return;
         }
         let size = self.mtu.size(config.budget, now);
@@ -855,7 +863,7 @@ impl Session {
                 }
                 Decoded::Invalid => {}
                 Decoded::Unauthenticated if len > config.budget => stats.oversize += 1,
-                _ if !lane.eligible() => {}
+                _ if !lane.can_receive(now) => {}
                 Decoded::Timing(m) => self.selection.active.observe(
                     m,
                     self.membership.id,
@@ -1678,7 +1686,7 @@ mod tests {
         now: Instant,
     ) {
         let mut relay = crate::relay_protocol::RelayServer::new(&config.relay_key);
-        lane.relay.restart(now);
+        lane.relay.refresh(now);
         for _ in 0..2 {
             let packet = lane.relay.poll(now).unwrap();
             let (reply, _) = relay
@@ -2044,11 +2052,16 @@ mod tests {
     }
 
     #[test]
-    fn three_probe_timeouts_restart_relay_authorization() {
+    fn probe_timeouts_stop_sending_but_keep_the_live_return_path() {
         let (config, codec, remote) = fixture();
-        let mut lane = Lane::new(0, config.targets[0].1, &config.relay_key).unwrap();
+        let app = net::socket(config.listen).unwrap();
+        let local = net::socket(config.listen).unwrap();
+        let mut session = Session::new(&config, Some(app.local_addr().unwrap()));
+        let lane = &mut session.lanes[0];
         let mut now = Instant::now();
-        qualify(&mut lane, &config, &codec, &remote, now);
+        qualify(lane, &config, &codec, &remote, now);
+        let peer = lane.socket.local_addr().unwrap();
+        let expires = lane.expires;
         let mut stats = Counters::default();
         for misses in 1..=3 {
             now += Duration::from_secs(2);
@@ -2064,11 +2077,62 @@ mod tests {
             );
             assert_eq!(lane.eligible(), misses < 3);
         }
-        assert_eq!(lane.token, [0; 16]);
         let timeout = now + Duration::from_secs(1);
-        assert!(!lane.relay.authorized(timeout));
-        assert!(lane.relay.poll(timeout).is_some());
-        assert_eq!(lane.metrics.samples, 0);
+        let hello = lane.relay.poll(timeout).unwrap();
+        for _ in 0..2 {
+            remote.send_to(b"fast copy", peer).unwrap();
+        }
+        session
+            .poll_lanes(&config, &codec, &local, &mut stats, timeout)
+            .unwrap();
+        let mut buf = [0; 32];
+        let len = app.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"fast copy");
+        assert_eq!(stats.duplicates, 1);
+        let lane = &mut session.lanes[0];
+        assert_eq!(lane.expires, expires);
+        assert!(!lane.eligible());
+        assert!(!lane.relay.authorized(timeout + Duration::from_secs(55)));
+
+        let retry = timeout + Duration::from_millis(500);
+        lane.advance(&config, &codec, true, retry, &mut stats);
+        assert!(remote.recv(&mut buf).is_err(), "probe before Ready");
+        let mut relay = crate::relay_protocol::RelayServer::new(&config.relay_key);
+        let challenge = relay.handle(&hello, peer, retry).unwrap().0;
+        lane.relay.receive(&challenge, retry);
+        let confirm = lane.relay.poll(retry).unwrap();
+        let ready = relay.handle(&confirm, peer, retry).unwrap().0;
+        lane.relay.receive(&ready, retry);
+        assert!(!lane.eligible());
+        lane.advance(&config, &codec, true, retry, &mut stats);
+        let probe = received(&remote, &codec).0;
+        assert_eq!(probe.token, [8; 16]);
+        assert_eq!(probe.budget, CONTROL_BUDGET);
+        answer(lane, Kind::Pong, &config, retry + Duration::from_millis(50));
+        assert!(lane.eligible());
+        assert_eq!(lane.metrics.samples, 1);
+        assert_eq!(lane.mtu.verified, CONTROL_BUDGET);
+    }
+
+    #[test]
+    fn return_path_requires_both_leases_and_current_baseline() {
+        let (config, codec, remote) = fixture();
+        let mut lane = Lane::new(0, config.targets[0].1, &config.relay_key).unwrap();
+        let now = Instant::now();
+        qualify(&mut lane, &config, &codec, &remote, now);
+        let deadline = now + Duration::from_secs(55);
+        lane.relay.refresh(now + Duration::from_secs(10));
+        assert!(!lane.can_receive(deadline));
+        assert!(lane.can_receive(now));
+        lane.expires = Some(now);
+        assert!(!lane.can_receive(now));
+        lane.expires = Some(deadline);
+        lane.mtu.failure(CONTROL_BUDGET);
+        assert!(!lane.can_receive(now));
+        lane.mtu.success(CONTROL_BUDGET, now);
+        assert!(lane.can_receive(now));
+        lane.reset([9; 16], now);
+        assert!(!lane.can_receive(now));
     }
 
     #[test]

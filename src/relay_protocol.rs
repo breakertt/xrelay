@@ -70,10 +70,13 @@ impl RelayClient {
             drain_until: None,
         }
     }
-    pub(crate) fn restart(&mut self, now: Instant) {
-        self.request = None;
-        self.next = now;
-        self.valid_until = now;
+    pub(crate) fn refresh(&mut self, now: Instant) {
+        if !self.refreshing() {
+            self.next = now;
+        }
+    }
+    pub(crate) fn refreshing(&self) -> bool {
+        self.request.is_some()
     }
     pub(crate) fn authorized(&self, now: Instant) -> bool {
         now < self.valid_until && self.drain_until.is_none_or(|at| now < at)
