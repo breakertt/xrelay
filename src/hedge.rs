@@ -604,6 +604,27 @@ mod tests {
     }
 
     #[test]
+    fn first_complete_rate_estimate_triggers_one_extra_probe_round() {
+        let start = Instant::now();
+        let codec = Codec::new(&[2; 32]);
+        let mut schedule = ScheduleState::default();
+        assert!(schedule.apply(1, &vec![(0, 1), (1, 2)], start));
+        let mut paths = Capture(vec![path(1, 0), path(2, 1)], vec![]);
+        let mut stats = Counters::default();
+        for ms in 0..=30 {
+            let now = start + Duration::from_millis(ms);
+            if ms > 0 {
+                let lane = if ms < 10 { 1 } else { 2 };
+                schedule.sample(lane, 1_000_000 + ms as i64 * 1000, 1200, now);
+            }
+            schedule
+                .probe(&mut paths, &codec, [3; 16], false, now, &mut stats)
+                .unwrap();
+            assert_eq!(paths.1.len(), if ms < 16 { 2 } else { 4 });
+        }
+    }
+
+    #[test]
     fn only_three_distinct_fitting_groups_can_skip_receipts() {
         let now = Instant::now();
         let codec = Codec::new(&[2; 32]);

@@ -184,13 +184,16 @@ Switching groups does not send extra copies through the previous primary.
 ### Arrival time and packet order
 
 With duplicate suppression and multiple active groups, each endpoint sends a timing probe on each primary lane.
-The first four intervals are 120 ms. After one second without traffic in either direction, the interval increases to 900 ms.
+The first four intervals normally last 120 ms. After one second without traffic in either direction, the interval increases to 900 ms.
 When traffic resumes, each endpoint measures the 120 ms interval from its last probe.
 This lets a receiver send feedback during a one-way transfer.
 The receiver uses one probe as a time reference for all paths. This cancels a constant clock offset between the endpoints.
 Each path can return feedback for all paths. A sample expires after three seconds.
 The sender estimates the queue time from packet sizes and the arrival intervals of large datagrams.
 These intervals do not measure spare capacity on a shared link.
+When the receiver first has a rate estimate for every path in a schedule, it sends a probe round immediately.
+Periodic probes still carry estimates for individual paths.
+The sender can accept the first rate for a recent probe without changing the delay or its expiration time.
 The sender prefers fresh samples within each health class. Without fresh samples, it rotates across paths in the best available class.
 In the health file, `generation` identifies the active schedule and `selected_groups` lists candidates.
 The client counter `pong_selections` counts proposals that a Pong confirmed before the direct acknowledgement arrived.

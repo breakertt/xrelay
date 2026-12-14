@@ -284,7 +284,14 @@ impl ScheduleState {
     pub fn sample(&mut self, lane: u64, us: i64, len: usize, now: Instant) {
         if let Some(i) = self.position(lane) {
             self.timing.last_data = Some(now);
-            self.timing.paths[i].sample(us, len);
+            let path = &mut self.timing.paths[i];
+            let unknown = path.rate == 0;
+            path.sample(us, len);
+            // Send one complete set of initial rates as soon as it is
+            // available. Keep the periodic probes for silent paths.
+            if unknown && path.rate > 0 && self.timing.paths.iter().all(|p| p.rate > 0) {
+                self.timing.last_probe = None;
+            }
         }
     }
 
@@ -430,14 +437,21 @@ impl ScheduleState {
         }
         stats.control_in += 1;
         for (p, (report, delta, rate)) in t.paths.iter_mut().zip(m.feedback) {
-            if report > p.applied && report <= t.seq && delta.unsigned_abs() < 500 {
+            if report > t.seq || delta.unsigned_abs() >= 500 {
+                continue;
+            }
+            if report > p.applied {
                 p.applied = report;
                 p.updated = Some(now);
                 p.delay = if delta.unsigned_abs() <= 2 { 0 } else { delta };
-                if rate > 0 {
-                    p.mbps = rate;
-                }
                 stats.timing_samples += 1;
+            } else if report != p.applied || p.mbps != 0 || !p.fresh(now) {
+                continue;
+            }
+            // The first rate can follow the delay for the same probe.
+            // It cannot refresh the timestamp or replace an existing rate.
+            if rate > 0 {
+                p.mbps = rate;
             }
         }
     }
@@ -484,6 +498,27 @@ mod tests {
             assert!(s.apply(2, &vec![(2, 4), (7, 3)], now));
             s.observe(message(4), SID, 4, 1000, now, &mut stats);
             assert!(s.timing.best(now).is_none());
+        }
+    }
+
+    #[test]
+    fn initial_rates_do_not_renew_or_replace_a_delay_sample() {
+        let now = Instant::now();
+        let mut s = state(now);
+        let mut stats = Counters::default();
+        let mut first = message(3);
+        first.feedback.fill((1, 10, 0));
+        s.observe(first, SID, 3, 1000, now, &mut stats);
+
+        let later = now + Duration::from_millis(20);
+        s.observe(message(4), SID, 4, 1000, later, &mut stats);
+        let mut repeated = message(9);
+        repeated.feedback.fill((1, 30, 100));
+        s.observe(repeated, SID, 9, 1000, later, &mut stats);
+        assert_eq!(stats.timing_samples, 3);
+        for (path, rate) in s.timing.paths.iter().zip([30, 10, 20]) {
+            assert_eq!((path.delay, path.mbps), (10, rate));
+            assert!(!path.fresh(now + Duration::from_secs(3)));
         }
     }
 
