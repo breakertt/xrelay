@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from bpf_map import map_id
 
 root=Path(sys.argv[1]); a,b,relay,landing=sys.argv[2:]
 processes=[]; logs=[]; serial=0
@@ -44,7 +45,7 @@ def assert_echo(peer):
     return result
 
 def dump(name):
-    value=json.loads(run(relay,'bpftool','-j','map','dump','pinned',root/'bpf/relay/maps/flows'))
+    value=json.loads(run(relay,'bpftool','-j','map','dump','id',map_id(daemon.pid,'flows')))
     (root/(name+'.json')).write_text(json.dumps(value,indent=2))
     return value
 
@@ -53,7 +54,7 @@ try:
     assert macs[0]!=macs[1],macs
     (root/'peer-macs.json').write_text(json.dumps(macs))
     (root/'key').write_bytes(os.urandom(32))
-    config=dict(key_file=str(root/'key'),object=str(root/'relay.o'),pin_directory=str(root/'bpf/relay'),interfaces=['ra','rb','rs'],quota_command=['true'],endpoints=[dict(listen='0.0.0.0:443',upstream='10.242.0.2:443'),dict(listen='[::]:443',upstream='[fd42:242::2]:443')])
+    config=dict(key_file=str(root/'key'),interfaces=['ra','rb','rs'],quota_command=['true'],endpoints=[dict(listen='0.0.0.0:443',upstream='10.242.0.2:443'),dict(listen='[::]:443',upstream='[fd42:242::2]:443')])
     (root/'relay.json').write_text(json.dumps(config))
     (root/'echo.py').write_text('''import socket,selectors,json
 sel=selectors.DefaultSelector()
@@ -66,7 +67,7 @@ while True:
    print(json.dumps(dict(payload=data.decode(),peer=peer)),flush=True);key.fileobj.sendto(data,peer)
 ''')
     spawn(landing,'echo','python3',root/'echo.py')
-    spawn(relay,'relay',root/'xrelay','relay',root/'relay.json')
+    daemon=spawn(relay,'relay',root/'xrelay','relay',root/'relay.json')
     wait(lambda:any(e.get('event')=='relay_dns' for e in events('relay')))
     for family,remote,local in [(4,'10.241.0.1:443','10.241.0.2:40000'),(6,'[fd42:241::1]:443','[fd42:241::2]:40000')]:
         for tag,ns in [('a',a),('b',b)]:

@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #[path = "../src/relay_protocol.rs"]
 mod relay_protocol;
+#[path = "../src/wire.rs"]
+mod wire;
 use anyhow::{ensure, Result};
 use relay_protocol::RelayClient;
 use std::{

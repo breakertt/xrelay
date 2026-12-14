@@ -23,7 +23,6 @@ cleanup() {
         if ((${#owned[@]})); then kill -KILL "${owned[@]}" 2>/dev/null || true; fi
         ip netns del "$ns"
     done
-    if mountpoint -q "$work/bpf"; then umount "$work/bpf"; fi
     echo "exit=$rc results=$work"
     exit "$rc"
 }
@@ -52,8 +51,6 @@ if [[ ${2:-} == client-source ]]; then
     python3 "$work/tests/address_lifecycle.py" "$work" "$client" "$relay" "$landing" client-source
     exit
 fi
-mkdir "$work/bpf"
-mount -t bpf bpf "$work/bpf"
 cat > "$work/pass.c" <<'C'
 #include <linux/bpf.h>
 __attribute__((section("xdp.frags"),used)) int pass(struct xdp_md *ctx) { return XDP_PASS; }

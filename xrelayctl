@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# One installation, health and cleanup interface for the three production roles.
+# Installation and health checks for the three roles.
 set -euo pipefail
-usage() { echo 'usage: xrelayctl setup BUILD_DIRECTORY | health client|server|relay | cleanup client|server|relay' >&2; exit 2; }
+usage() { echo 'usage: xrelayctl setup BUILD_DIRECTORY | health client|server|relay' >&2; exit 2; }
 [[ $# == 2 ]] || usage
 case "$1" in
 setup)
     [[ $EUID == 0 ]] || { echo 'setup requires root' >&2; exit 1; }
     build=$(realpath "$2")
     source_dir=$(cd -- "$(dirname "$0")" && pwd)
-    for artifact in xrelay relay.o; do [[ -s $build/$artifact ]] || { echo "missing $build/$artifact" >&2; exit 1; }; done
+    [[ -x $build/xrelay ]] || { echo "missing $build/xrelay" >&2; exit 1; }
     install -d -m 0755 /opt/xrelay
     install -d -m 0700 /etc/xrelay
     install -m 0755 "$build/xrelay" "$source_dir/xrelayctl" "$source_dir/quota-check.py" /opt/xrelay/
-    install -m 0644 "$build/relay.o" /opt/xrelay/relay.o
     install -m 0644 "$source_dir/xrelay@.service" /etc/systemd/system/xrelay@.service
     systemd-analyze verify /etc/systemd/system/xrelay@.service
     systemctl daemon-reload
@@ -27,13 +26,6 @@ value=json.load(open('/run/xrelay-'+sys.argv[1]+'/health.json'))
 assert time.time()-value['updated_unix']<15,'health snapshot is stale'
 print(json.dumps(value,sort_keys=True))
 PYHEALTH
-    ;;
-cleanup)
-    case "$2" in
-    relay) exec /opt/xrelay/xrelay relay-cleanup /etc/xrelay/relay.json ;;
-    client|server) : ;; # Their sockets and sessions belong to the process.
-    *) usage ;;
-    esac
     ;;
 *) usage ;;
 esac

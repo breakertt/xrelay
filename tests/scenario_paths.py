@@ -56,7 +56,7 @@ else:
         processes.append(p);return p
     try:
         for name in ['key','relay-key']:(root/name).write_bytes(os.urandom(32))
-        relay=dict(key_file=str(root/'relay-key'),object=str(root/'relay.o'),pin_directory=str(root/'bpf/relay'),
+        relay=dict(key_file=str(root/'relay-key'),
                    interfaces=['rc','rs'],quota_command=['true'],endpoints=[
                        dict(listen='192.0.2.1:443',upstream='10.242.0.2:443'),
                        dict(listen='[fd42:248::1]:443',upstream='[fd42:242::2]:443')])

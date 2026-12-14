@@ -3,13 +3,16 @@ mod client;
 mod dedup;
 mod delivery;
 mod hedge;
+mod multipath;
 mod net;
+mod order;
 mod policy;
 mod protocol;
 mod relay;
 mod relay_protocol;
 mod resolver;
 mod server;
+mod wire;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -44,10 +47,9 @@ pub struct GroupConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     key_file: PathBuf,
-    #[serde(default)]
-    relay_key_file: Option<PathBuf>,
+    relay_key_file: PathBuf,
     #[serde(skip)]
-    relay_key: Option<[u8; 32]>,
+    relay_key: [u8; 32],
     listen: SocketAddr,
     groups: Vec<GroupConfig>,
     #[serde(default)]
@@ -55,7 +57,7 @@ pub struct ClientConfig {
     #[serde(default = "enabled")]
     deduplicate: bool,
     #[serde(skip)]
-    entries: Vec<Vec<SocketAddr>>,
+    targets: Vec<(usize, SocketAddr)>,
     #[serde(skip)]
     entry_groups: Vec<u8>,
     #[serde(default = "budget_default")]
@@ -93,12 +95,7 @@ impl ClientConfig {
                 .is_none_or(|n| n > 0 && n <= self.groups.len()),
             "max_active_groups exceeds the configured group count"
         );
-        anyhow::ensure!(
-            self.relay_key_file.is_some(),
-            "relay_key_file is required for every production entry"
-        );
         let mut names = std::collections::HashSet::new();
-        self.entries.clear();
         self.entry_groups.clear();
         for (id, group) in self.groups.iter().enumerate() {
             anyhow::ensure!(
@@ -106,13 +103,11 @@ impl ClientConfig {
                 "group names must be unique and contain 1..64 bytes"
             );
             anyhow::ensure!(!group.entries.is_empty(), "each group requires an entry");
-            for entry in &group.entries {
-                self.entries.push(entry.parse().into_iter().collect());
-                self.entry_groups.push(id as u8);
-            }
+            self.entry_groups
+                .extend(std::iter::repeat_n(id as u8, group.entries.len()));
         }
         anyhow::ensure!(
-            self.entries.len() <= client::MAX_LANES,
+            self.entry_groups.len() <= client::MAX_LANES,
             "configure at most {} entries",
             client::MAX_LANES
         );
@@ -149,11 +144,10 @@ fn main() -> Result<()> {
             let mut c: ClientConfig = serde_json::from_slice(&contents)?;
             check_budget(c.budget)?;
             c.prepare()?;
-            c.relay_key = c.relay_key_file.as_deref().map(read_key).transpose()?;
+            c.relay_key = read_key(&c.relay_key_file)?;
             let key = protocol::Codec::new(&read_key(&c.key_file)?);
             client::run(c, key)
         }
-        "relay-cleanup" => relay::cleanup(serde_json::from_slice(&contents)?),
         "relay" => relay::run(serde_json::from_slice(&contents)?),
         "server" => {
             let c: ServerConfig = serde_json::from_slice(&contents)?;
@@ -176,9 +170,8 @@ mod config_tests {
     fn production_requires_relay_credentials_and_rejects_legacy_modes() {
         let base = serde_json::json!({"key_file":"/test/key", "listen":"127.0.0.1:7000",
             "groups":[{"name":"a", "entries":["relay.example:443"]}]});
-        let mut config: ClientConfig = serde_json::from_value(base.clone()).unwrap();
         assert!(
-            config.prepare().is_err(),
+            serde_json::from_value::<ClientConfig>(base.clone()).is_err(),
             "unauthenticated production path accepted"
         );
         let mut legacy = base;
@@ -192,7 +185,7 @@ mod config_tests {
     #[test]
     fn hostnames_are_public_entries() {
         let config = serde_json::from_value::<ClientConfig>(serde_json::json!({
-            "key_file":"/test/key", "listen":"127.0.0.1:7000",
+            "key_file":"/test/key", "relay_key_file":"/test/relay-key", "listen":"127.0.0.1:7000",
             "groups":[{"name":"machine-a", "entries":["relay.example.net:443"]}]
         }));
         assert!(config.is_ok(), "hostname rejected");
@@ -200,7 +193,7 @@ mod config_tests {
     #[test]
     fn machine_groups_are_the_public_default() {
         let config = serde_json::from_value::<ClientConfig>(serde_json::json!({
-            "key_file":"/test/key", "listen":"127.0.0.1:7000",
+            "key_file":"/test/key", "relay_key_file":"/test/relay-key", "listen":"127.0.0.1:7000",
             "groups":[{"name":"machine-a", "entries":["127.0.0.1:443", "[::1]:443"]}]
         }));
         assert!(config.is_ok(), "group configuration was rejected");

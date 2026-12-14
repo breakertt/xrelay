@@ -150,6 +150,12 @@ class Grouped(unittest.TestCase):
     def wait_selection(self, count):
         self.wait(lambda: self.selected() is not None and len(self.selected()['groups']) == count, 12)
 
+    def ceilings(self):
+        selected = self.selected()
+        verified = {e['lane']: e['verified'] for e in self.events()
+                    if e.get('event') == 'probe' and e['session'] == selected['session']}
+        return {group: verified[lane] for group, lane in selected['groups']}
+
     def wait(self, condition, seconds):
         deadline = time.monotonic() + seconds
         while not condition():
@@ -245,7 +251,7 @@ class Grouped(unittest.TestCase):
         self.start(lanes_per_entry=1, prefer_full_mtu=True)
         self.relays[0].cap = 1232
         self.relays[1].delay = .065
-        self.wait(lambda: [(r[0], r[1][1]) for r in self.selected()['groups']] == [(1, 1400)], 45)
+        self.wait(lambda: self.ceilings() == {1: 1400}, 45)
         peer = self.received[-1][1]
         packets = [b'g:' + bytes([i]) * 1396 for i in range(10)]
         for packet in packets:
@@ -304,7 +310,7 @@ class Grouped(unittest.TestCase):
         for direction in ('up', 'down'):
             self.assertEqual(sum(p in clean for r in self.relays for p in r.business[direction]), 4)
         self.assertEqual(self.drain(self.app), [])
-        # Lose the receipts (76 bytes or more), but deliver both copies.
+        # The cap admits the short payload but drops the encrypted receipts.
         packet = b'g:no-ack'
         for r in self.relays:
             r.cap = len(packet)
@@ -319,14 +325,11 @@ class Grouped(unittest.TestCase):
     def test_size_aware_round_robin_preserves_both_directions(self):
         self.start(lanes_per_entry=1)
         self.relays[0].cap = 1232
-        def ceilings():
-            selected = self.selected()
-            return {} if selected is None else {r[0]: r[1][1] for r in selected['groups']}
-        self.wait(lambda: ceilings() == {0: 1232, 1: 1400}, 15)
+        generation = self.selected()['generation']
+        self.wait(lambda: self.ceilings() == {0: 1232, 1: 1400}, 15)
         time.sleep(1.1)
         for size, expected in [(200, [[20, 20], [20, 20]]), (1350, [[0, 0], [40, 40]])]:
             schedule = self.selected()
-            self.assertTrue(all(route[2] is None for route in schedule['groups']))
             self.timeline.append(dict(phase='stable-size-start', size=size, at=time.monotonic(), selected=schedule))
             before = [[len(r.business[d]) for d in ['up', 'down']] for r in self.relays]
             packets = [b'g:mtu:' + size.to_bytes(2, 'big') + i.to_bytes(4, 'big') + bytes(size - 12)
@@ -345,7 +348,8 @@ class Grouped(unittest.TestCase):
             self.assertEqual(self.selected()['groups'], schedule['groups'])
             self.timeline.append(dict(phase='stable-size-end', size=size, at=time.monotonic(), selected=self.selected(), packets_per_group=after))
         self.relays[0].cap = 65535
-        self.wait(lambda: ceilings() == {0: 1400, 1: 1400}, 40)
+        self.wait(lambda: self.ceilings() == {0: 1400, 1: 1400}, 40)
+        self.assertEqual(self.selected()['generation'], generation)
         if os.environ.get('XRELAY_TEST_OUTPUT'):
             self.preserve('stable-size-aware')
 
@@ -353,16 +357,15 @@ class Grouped(unittest.TestCase):
         self.start(same_machine=True, lanes_per_entry=1)
         self.wait(lambda:len({e['lane'] for e in self.events() if e.get('event')=='probe' and e.get('session')==self.selected()['session']})==2, 8)
         initial = self.selected()
-        primary = initial['groups'][0][1][0]
+        primary = initial['groups'][0][1]
         lane_entries = {e['lane']:e['entry'] for e in self.events() if e.get('event')=='lane'}
         old_entry = lane_entries[primary]
         self.relays[old_entry].delay = .04
         self.timeline.append(dict(phase='healthy-primary-slowed', at=time.monotonic(), selected=initial, old_entry=old_entry))
-        self.wait(lambda:self.selected()['groups'][0][1][0]!=primary and self.selected()['groups'][0][2] is not None, 25)
+        self.wait(lambda:self.selected()['groups'][0][1]!=primary, 25)
         switched = self.selected()
         acknowledged_at = time.monotonic()
         self.timeline.append(dict(phase='overlap-ack-observed', at=acknowledged_at, selected=switched))
-        self.assertEqual(switched['groups'][0][2][0], primary)
         self.assertGreater(switched['generation'], initial['generation'])
         self.assertTrue(all(r.loss==0 and r.dropped==0 for r in self.relays))
         packet = b'g:healthy-overlap:' + bytes(180)
@@ -383,7 +386,7 @@ class Grouped(unittest.TestCase):
         expected[1-old_entry] = [1,1]
         self.assertEqual([[r.business[d].count(late) for d in ['up','down']] for r in self.relays], expected)
         self.assertEqual(sum(data==late for data,_ in self.received), 1)
-        self.assertEqual(self.selected()['groups'][0][1][0], switched['groups'][0][1][0])
+        self.assertEqual(self.selected()['generation'], switched['generation'])
         self.timeline.append(dict(phase='expired-overlap-data', at=time.monotonic(), selected=self.selected(), copies=len(returned)))
         if os.environ.get('XRELAY_TEST_OUTPUT'):
             self.preserve('healthy-handoff')

@@ -1,8 +1,10 @@
 //! Sample unchanged business datagrams on each authenticated lane. A probe
 //! carries uplink samples; its Pong returns the result and downlink samples.
 use crate::{
-    hedge::Receipts,
-    protocol::{Batch, Report},
+    dedup::Dedup,
+    hedge::{Hedge, Receipts},
+    net::Counters,
+    protocol::{Batch, Receipt, Report, MAX_GROUPS},
 };
 use siphasher::sip::SipHasher13;
 use std::{
@@ -37,7 +39,37 @@ impl Delivery {
         hash
     }
 
-    pub fn received(&mut self, token: &[u8; 16], data: &[u8], now: Instant) {
+    /// A duplicate still proves delivery on this lane. Record it before
+    /// consulting the session-wide cache, including for repair copies.
+    pub fn duplicate(
+        &mut self,
+        token: &[u8; 16],
+        data: &[u8],
+        now: Instant,
+        cache: &mut Dedup,
+        stats: &mut Counters,
+    ) -> bool {
+        self.received(token, data, now);
+        let duplicate = cache.duplicate(data, now);
+        stats.duplicates += u64::from(duplicate);
+        duplicate
+    }
+
+    pub fn receipt(
+        &mut self,
+        token: [u8; 16],
+        lane: u64,
+        ack: &Receipt,
+        hedge: &mut Hedge,
+        stats: &mut Counters,
+    ) {
+        if self.receipts.accept(token, ack) {
+            stats.control_in += 1;
+            hedge.confirm(lane, ack, stats);
+        }
+    }
+
+    fn received(&mut self, token: &[u8; 16], data: &[u8], now: Instant) {
         if self.received.len() == HISTORY {
             self.evicted = self.received.pop_front().map(|r| r.0);
         }
@@ -62,7 +94,10 @@ impl Delivery {
                 (age <= MAX_AGE).then_some((hash, age.as_millis() as u16))
             })
             .collect();
-        Report { tags, up }
+        let repair = request
+            .and_then(|r| r.repair)
+            .filter(|p| usize::from(p.group) < MAX_GROUPS);
+        Report { tags, up, repair }
     }
 
     fn measure(&self, report: &Report, now: Instant) -> Batch {
@@ -161,6 +196,7 @@ mod tests {
         let mut m = Control::new(Kind::Pong, [255; 16], u64::MAX, u64::MAX);
         m.token = [255; 16];
         m.budget = 1452;
+        m.retire = vec![u64::MAX; crate::protocol::MAX_BINDINGS_PER_SESSION];
         m.observed = Some(
             "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535"
                 .parse()
@@ -168,6 +204,11 @@ mod tests {
         );
         m.delivery = Some(Report {
             tags: vec![(u64::MAX, 3000); SAMPLES],
+            repair: Some(crate::protocol::RepairPath {
+                group: 7,
+                wait_ms: 650,
+                cost: u16::MAX,
+            }),
             up: Batch {
                 sent: 16,
                 missed: 12,

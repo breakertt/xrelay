@@ -1,8 +1,5 @@
-use crate::protocol::{Batch, GroupRoute, RouteLane, Schedule, CONTROL_SIZES, MAX_GROUPS};
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use crate::protocol::{Batch, Schedule, MAX_GROUPS};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
@@ -121,16 +118,18 @@ impl Hold {
             self.challenger = None;
             return true;
         }
-        if self.challenger.is_none_or(|(lane, _)| lane != next.lane) {
-            self.challenger = Some((next.lane, now));
-        }
-        let held = self
-            .since
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(10));
-        let sustained = self
-            .challenger
-            .is_some_and(|(_, t)| now.duration_since(t) >= Duration::from_secs(2));
-        !(sustained && (held || current.impaired()))
+        let since = match self.challenger {
+            Some((lane, since)) if lane == next.lane => since,
+            _ => {
+                self.challenger = Some((next.lane, now));
+                now
+            }
+        };
+        now.duration_since(since) < Duration::from_secs(2)
+            || (!current.impaired()
+                && self
+                    .since
+                    .is_none_or(|t| now.duration_since(t) < Duration::from_secs(10)))
     }
 }
 
@@ -143,9 +142,51 @@ struct Group {
 }
 
 impl Group {
+    fn select<'a>(
+        &mut self,
+        id: u8,
+        candidates: &'a [Candidate<'a>],
+        now: Instant,
+    ) -> Option<&'a Candidate<'a>> {
+        let mut available = candidates
+            .iter()
+            .filter(|c| c.group == id && c.metrics.eligible());
+        let Some(best) = available.clone().min_by(|a, b| {
+            a.metrics
+                .score()
+                .total_cmp(&b.metrics.score())
+                .then(a.lane.cmp(&b.lane))
+        }) else {
+            *self = Self::default();
+            return None;
+        };
+        if let Some(old) = available.find(|c| Some(c.lane) == self.primary) {
+            if old.lane == best.lane || best.metrics.samples < 3 {
+                self.hold.challenger = None;
+                return Some(old);
+            }
+            if self.hold.keep(old.metrics, best, now) {
+                return Some(old);
+            }
+        }
+        // A replacement must qualify on its own measurements.
+        *self = Self {
+            primary: Some(best.lane),
+            hold: Hold::start(now),
+            ..Self::default()
+        };
+        Some(best)
+    }
+
     // Only one transition can be pending. Measurements in the gap between
     // admission and withdrawal keep the current state and cancel the timer.
-    fn exclusion(&mut self, m: &Metrics, best: &Metrics, now: Instant) -> Option<&'static str> {
+    fn exclusion(
+        &mut self,
+        m: &Metrics,
+        best: &Metrics,
+        now: Instant,
+        timed: bool,
+    ) -> Option<&'static str> {
         if m.samples < 3 {
             self.admitted = false;
             self.changing_since = None;
@@ -155,6 +196,17 @@ impl Group {
             (0.10, 30.0, 1.35)
         } else {
             (0.05, 20.0, 1.20)
+        };
+        // A longer RTT can hide a faster return path. Only relax admission
+        // when the endpoints can measure direction and restore packet order.
+        let (skew, factor) = if timed && best.rtt_ms >= 150.0 {
+            if self.admitted {
+                (160., 1.95)
+            } else {
+                (125., 1.7)
+            }
+        } else {
+            (skew, factor)
         };
         let reason = if m.effective_loss() > loss {
             Some("loss")
@@ -179,6 +231,7 @@ impl Group {
 }
 #[derive(Default)]
 pub struct Scheduler {
+    pub timed: bool,
     groups: [Group; MAX_GROUPS],
     order: Vec<u8>,
     solo: Hold,
@@ -190,6 +243,7 @@ pub struct Candidate<'a> {
     pub lane: u64,
     pub metrics: &'a Metrics,
     pub ceiling: u16,
+    pub draining: bool,
 }
 
 impl Scheduler {
@@ -199,69 +253,42 @@ impl Scheduler {
         maximum: usize,
         now: Instant,
     ) -> Schedule {
-        let mut primaries = Vec::new();
         self.exclusions.clear();
-        for (id, group) in self.groups.iter_mut().enumerate() {
-            let mut available = candidates
-                .iter()
-                .filter(|c| c.group as usize == id && c.metrics.eligible());
-            let Some(best) = available.clone().min_by(|a, b| {
-                a.metrics
-                    .score()
-                    .total_cmp(&b.metrics.score())
-                    .then(a.lane.cmp(&b.lane))
-            }) else {
-                *group = Group::default();
+        let primaries: [_; MAX_GROUPS] = std::array::from_fn(|id| {
+            let primary = self.groups[id].select(id as u8, candidates, now);
+            if primary.is_none() {
                 self.exclusions.push((id as u8, "unusable"));
-                continue;
-            };
-            let current = available.find(|c| Some(c.lane) == group.primary);
-            let selected = match current {
-                Some(old) if old.lane == best.lane || best.metrics.samples < 3 => {
-                    group.hold.challenger = None;
-                    old
-                }
-                Some(old) if group.hold.keep(old.metrics, best, now) => old,
-                _ => best,
-            };
-            if group.primary != Some(selected.lane) {
-                // Admission and hold timers belong to the old lane.
-                *group = Group {
-                    primary: Some(selected.lane),
-                    hold: Hold::start(now),
-                    ..Group::default()
-                };
             }
-            primaries.push(selected);
-        }
+            primary
+        });
         let by_score = |a: &&Candidate<'_>, b: &&Candidate<'_>| {
             a.metrics.score().total_cmp(&b.metrics.score())
         };
-        let Some(best) = primaries.iter().copied().min_by(by_score) else {
+        let Some(best) = primaries.into_iter().flatten().min_by(by_score) else {
             self.order.clear();
             return vec![];
         };
         let mut accepted = Vec::new();
-        for &candidate in &primaries {
-            let id = candidate.group;
-            if let Some(reason) =
-                self.groups[id as usize].exclusion(candidate.metrics, best.metrics, now)
-            {
-                self.exclusions.push((id, reason));
-            } else {
-                accepted.push(candidate);
+        for c in primaries.into_iter().flatten() {
+            match self.groups[c.group as usize].exclusion(
+                c.metrics,
+                best.metrics,
+                now,
+                self.timed && maximum > 1,
+            ) {
+                Some(reason) => self.exclusions.push((c.group, reason)),
+                None => accepted.push(c),
             }
         }
         if accepted.is_empty() {
             accepted.push(best);
         }
-        // Admission already has hysteresis. The single-group fallback used to
-        // bypass it on every score crossover, even with healthy business data.
+        // Apply the same hold to single-group failover as to lane replacement.
         let previous = match self.order.as_slice() {
             [id] => Some(*id),
             _ => None,
         };
-        let current = primaries.into_iter().find(|c| Some(c.group) == previous);
+        let current = previous.and_then(|id| primaries[id as usize]);
         if let Some(old) = current.filter(|old| !accepted.iter().any(|c| c.group == old.group)) {
             let challenger = accepted.iter().copied().min_by(by_score).unwrap();
             if self.solo.keep(old.metrics, challenger, now) {
@@ -285,10 +312,7 @@ impl Scheduler {
             self.solo = Hold::start(now);
         }
         self.exclusions.retain(|(id, _)| !self.order.contains(id));
-        accepted
-            .into_iter()
-            .map(|c| GroupRoute(c.group, RouteLane(c.lane, c.ceiling), None))
-            .collect()
+        accepted.into_iter().map(|c| (c.group, c.lane)).collect()
     }
 }
 
@@ -296,9 +320,10 @@ impl Scheduler {
 /// An exact retry acknowledges the original contents without restarting any timer.
 #[derive(Default)]
 pub struct ScheduleState {
+    pub timing: crate::multipath::Estimator,
     pub generation: u64,
     pub routes: Schedule,
-    overlaps: Vec<(u8, u64, Instant)>,
+    overlaps: [Option<(u64, Instant)>; MAX_GROUPS],
     cursor: usize,
 }
 impl ScheduleState {
@@ -310,116 +335,70 @@ impl ScheduleState {
         if generation <= self.generation {
             return self.matches(generation, routes);
         }
-        let mut groups = HashSet::new();
-        let mut lanes = HashSet::new();
-        if routes.is_empty()
-            || routes.len() > MAX_GROUPS
-            || routes.iter().any(|r| {
-                usize::from(r.0) >= MAX_GROUPS
-                    || !groups.insert(r.0)
-                    || std::iter::once(r.1)
-                        .chain(r.2)
-                        .any(|l| !CONTROL_SIZES.contains(&usize::from(l.1)) || !lanes.insert(l.0))
-            })
-        {
+        if routes.is_empty() || routes.len() > MAX_GROUPS {
             return false;
         }
-        let mut overlaps = Vec::new();
-        for route in routes {
-            if let Some(lane) = route.2 {
-                if let Some(previous) = self
-                    .overlaps
-                    .iter()
-                    .find(|(g, l, _)| *g == route.0 && *l == lane.0)
-                {
-                    overlaps.push(*previous);
-                } else if self
-                    .routes
-                    .iter()
-                    .any(|r| r.0 == route.0 && r.1 .0 == lane.0)
-                {
-                    overlaps.push((route.0, lane.0, now + Duration::from_secs(1)));
-                } else {
-                    return false;
-                }
+        let mut overlaps = [None; MAX_GROUPS];
+        for (i, &(group, lane)) in routes.iter().enumerate() {
+            if usize::from(group) >= MAX_GROUPS
+                || routes[..i].iter().any(|&(g, l)| g == group || l == lane)
+            {
+                return false;
             }
+            let Some(&(_, old)) = self.routes.iter().find(|r| r.0 == group) else {
+                continue;
+            };
+            // Other groups can change during a handoff. Keep the original deadline.
+            let previous = if old == lane {
+                self.overlaps[group as usize]
+            } else {
+                Some((old, now + Duration::from_secs(1)))
+            };
+            overlaps[group as usize] =
+                previous.filter(|(id, _)| !routes.iter().any(|r| r.1 == *id));
         }
         self.routes = routes.clone();
         self.generation = generation;
+        self.timing = crate::multipath::Estimator::new(routes.len(), now);
         self.overlaps = overlaps;
         true
     }
-    pub fn overlap_live(&self, group: u8, lane: u64, now: Instant) -> bool {
-        self.overlaps
-            .iter()
-            .any(|(g, l, until)| *g == group && *l == lane && now < *until)
-    }
-    pub fn contains(&self, lane: u64) -> bool {
-        self.routes
-            .iter()
-            .any(|r| r.1 .0 == lane || r.2.is_some_and(|l| l.0 == lane))
-    }
-    fn live_members(&self, route: &GroupRoute, now: Instant) -> impl Iterator<Item = RouteLane> {
-        std::iter::once(route.1).chain(route.2.filter(|l| self.overlap_live(route.0, l.0, now)))
+    pub fn overlap(&self, group: u8, now: Instant) -> Option<u64> {
+        let (id, until) = self.overlaps[group as usize]?;
+        (now < until).then_some(id)
     }
 
-    pub fn has_live_lane(&self, now: Instant, eligible: impl Fn(u64) -> bool) -> bool {
+    pub fn lanes(&self, now: Instant) -> impl Iterator<Item = u64> + '_ {
         self.routes
             .iter()
-            .flat_map(|r| self.live_members(r, now))
-            .any(|l| eligible(l.0))
+            .flat_map(move |&(group, lane)| std::iter::once(lane).chain(self.overlap(group, now)))
     }
-    pub fn proposal(
-        &self,
-        mut primary: Schedule,
-        now: Instant,
-        eligible: impl Fn(u64) -> bool,
-    ) -> Schedule {
-        for new in &mut primary {
-            if let Some(old) = self.routes.iter().find(|r| r.0 == new.0) {
-                if old.1 .0 != new.1 .0 && eligible(old.1 .0) {
-                    new.2 = Some(old.1);
-                } else if let Some(lane) = old.2 {
-                    if self.overlap_live(old.0, lane.0, now) && eligible(lane.0) {
-                        new.2 = Some(lane);
-                    }
-                }
-            }
-        }
-        primary
-    }
-    /// Rotate over usable machine groups. An overlap receives only that group's datagram.
+    /// Return one lane and an optional overlap in the same group.
     pub fn targets(
         &mut self,
         now: Instant,
         length: usize,
-        eligible: impl Fn(u64) -> bool,
-    ) -> Vec<u64> {
-        // At most eight validated routes, each with one optional overlap.
-        // Only allocate the selected group's output, not one Vec per group.
+        ceiling: impl Fn(u64) -> Option<usize>,
+    ) -> Option<(u64, Option<u64>)> {
         let mut live = [(0, None); MAX_GROUPS];
         let mut count = 0;
-        for r in &self.routes {
-            let mut lanes = self
-                .live_members(r, now)
-                .filter(|l| length <= usize::from(l.1) && eligible(l.0))
-                .map(|l| l.0);
+        for &(group, lane) in &self.routes {
+            let mut lanes = std::iter::once(lane)
+                .chain(self.overlap(group, now))
+                .filter(|&id| ceiling(id).is_some_and(|limit| length <= limit));
             if let Some(first) = lanes.next() {
                 live[count] = (first, lanes.next());
                 count += 1;
             }
         }
         if count == 0 {
-            return vec![];
+            return None;
         }
-        let (first, second) = live[self.cursor % count];
+        let selected = self.pick(&live[..count], self.cursor, length, now);
         if count > 1 {
             self.cursor = self.cursor.wrapping_add(1);
         }
-        match second {
-            Some(other) => vec![first, other],
-            None => vec![first],
-        }
+        Some(selected)
     }
 }
 
@@ -433,8 +412,8 @@ mod tests {
             ..Metrics::default()
         }
     }
-    fn route(group: u8, id: u64) -> GroupRoute {
-        GroupRoute(group, RouteLane(id, 1400), None)
+    fn route(group: u8, id: u64) -> (u8, u64) {
+        (group, id)
     }
     fn sample<'a>(group: u8, lane: u64, metrics: &'a Metrics) -> Candidate<'a> {
         Candidate {
@@ -442,6 +421,7 @@ mod tests {
             lane,
             metrics,
             ceiling: 1400,
+            draining: false,
         }
     }
 
@@ -578,6 +558,24 @@ mod tests {
         assert_eq!(p.choose(&c, 1, now + Duration::from_secs(3)).len(), 1);
     }
     #[test]
+    fn only_timed_multipath_admits_a_long_rtt_complement() {
+        let a = metrics(205.);
+        let b = metrics(320.);
+        let c = metrics(400.);
+        let candidates = [sample(0, 1, &a), sample(1, 2, &b), sample(2, 3, &c)];
+        let now = Instant::now();
+        for timed in [false, true] {
+            let mut p = Scheduler {
+                timed,
+                ..Default::default()
+            };
+            p.choose(&candidates, 3, now);
+            let actual = p.choose(&candidates, 3, now + Duration::from_secs(2));
+            assert_eq!(actual.len(), if timed { 2 } else { 1 });
+        }
+    }
+
+    #[test]
     fn unlike_rtt_loss_and_insufficient_samples_exclude_groups() {
         let mut p = Scheduler::default();
         let now = Instant::now();
@@ -650,44 +648,56 @@ mod tests {
         let now = Instant::now();
         let mut s = ScheduleState::default();
         assert!(s.apply(1, &vec![route(0, 1), route(1, 3)], now));
-        let routes = vec![
-            GroupRoute(0, RouteLane(2, 1400), Some(RouteLane(1, 1400))),
-            route(1, 3),
-        ];
+        let routes = vec![(0, 2), (1, 3)];
         assert!(s.apply(2, &routes, now));
-        assert_eq!(s.targets(now, 100, |_| true), vec![2, 1]);
-        assert_eq!(s.targets(now, 100, |_| true), vec![3]);
+        assert_eq!(s.targets(now, 100, |_| Some(1400)), Some((2, Some(1))));
+        assert_eq!(s.targets(now, 100, |_| Some(1400)), Some((3, None)));
         assert!(s.apply(2, &routes, now + Duration::from_millis(900)));
         assert!(!s.apply(2, &vec![route(0, 3)], now));
         assert!(!s.apply(1, &vec![route(0, 1)], now));
         assert_eq!(
-            s.targets(now + Duration::from_secs(1), 100, |_| true),
-            vec![2]
+            s.targets(now + Duration::from_secs(1), 100, |_| Some(1400)),
+            Some((2, None))
         );
         assert!(s.apply(3, &routes, now + Duration::from_secs(2)));
         assert_eq!(
-            s.targets(now + Duration::from_secs(2), 100, |l| l != 3),
-            vec![2]
+            s.targets(now + Duration::from_secs(2), 100, |l| (l != 3)
+                .then_some(1400)),
+            Some((2, None))
         );
         assert!(s.apply(4, &vec![route(0, 2)], now + Duration::from_secs(3)));
-        assert!(
-            !s.apply(5, &routes, now + Duration::from_secs(4)),
-            "retired overlap revived"
-        );
-        assert!(s.targets(now, 100, |_| false).is_empty());
+        let later = now + Duration::from_secs(4);
+        assert!(s.apply(5, &routes, later));
+        assert_eq!(s.overlap(0, later), None, "retired overlap revived");
+        assert!(s.targets(later, 100, |_| None).is_none());
     }
+    #[test]
+    fn reverting_to_an_overlap_never_selects_the_same_lane_twice() {
+        let now = Instant::now();
+        let mut s = ScheduleState::default();
+        assert!(s.apply(1, &vec![route(0, 1)], now));
+        assert!(s.apply(2, &vec![(0, 2)], now));
+        assert_eq!(s.overlap(0, now), Some(1));
+        // Lane 2 fails while lane 1 is still its overlap.
+        assert!(s.apply(3, &vec![(0, 1)], now));
+        assert_eq!(
+            s.targets(now, 100, |id| (id == 1).then_some(1400)),
+            Some((1, None))
+        );
+        assert!(s.apply(4, &vec![(0, 1), (1, 2)], now));
+        assert_eq!(s.lanes(now).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
     #[test]
     fn forced_large_packets_leave_small_packets_in_rotation() {
         let now = Instant::now();
         let mut state = ScheduleState::default();
-        let routes = vec![
-            GroupRoute(0, RouteLane(1, 1232), None),
-            GroupRoute(1, RouteLane(2, 1400), None),
-        ];
+        let routes = vec![(0, 1), (1, 2)];
+        let limit = |id| Some(if id == 1 { 1232 } else { 1400 });
         assert!(state.apply(1, &routes, now));
         for expected in [1, 2, 1, 2] {
-            assert_eq!(state.targets(now, 1350, |_| true), vec![2]);
-            assert_eq!(state.targets(now, 200, |_| true), vec![expected]);
+            assert_eq!(state.targets(now, 1350, limit), Some((2, None)));
+            assert_eq!(state.targets(now, 200, limit), Some((expected, None)));
         }
     }
 
@@ -695,21 +705,18 @@ mod tests {
     fn unequal_family_ceilings_rotate_only_fitting_groups_and_overlap() {
         let now = Instant::now();
         let mut state = ScheduleState::default();
-        assert!(state.apply(1, &vec![GroupRoute(0, RouteLane(1, 1232), None)], now));
-        assert!(state.apply(
-            2,
-            &vec![
-                GroupRoute(0, RouteLane(2, 1452), Some(RouteLane(1, 1232))),
-                GroupRoute(1, RouteLane(3, 1444), None),
-            ],
-            now
-        ));
-        assert_eq!(state.targets(now, 1232, |_| true), vec![2, 1]);
-        assert_eq!(state.targets(now, 1232, |_| true), vec![3]);
-        assert_eq!(state.targets(now, 1445, |_| true), vec![2]);
-        assert_eq!(state.targets(now, 1445, |_| true), vec![2]);
-        assert!(state.targets(now, 1453, |_| true).is_empty());
-        assert_eq!(state.targets(now, 1232, |id| id != 2), vec![1]);
+        assert!(state.apply(1, &vec![(0, 1)], now));
+        assert!(state.apply(2, &vec![(0, 2), (1, 3)], now));
+        let limit = |id| Some([0, 1232, 1452, 1444][id as usize]);
+        assert_eq!(state.targets(now, 1232, limit), Some((2, Some(1))));
+        assert_eq!(state.targets(now, 1232, limit), Some((3, None)));
+        assert_eq!(state.targets(now, 1445, limit), Some((2, None)));
+        assert_eq!(state.targets(now, 1445, limit), Some((2, None)));
+        assert!(state.targets(now, 1453, limit).is_none());
+        assert_eq!(
+            state.targets(now, 1232, |id| limit(id).filter(|_| id != 2)),
+            Some((1, None))
+        );
     }
 
     #[test]
@@ -719,7 +726,10 @@ mod tests {
         assert!(!s.apply(1, &vec![route(0, 1), route(0, 2)], now));
         assert!(!s.apply(1, &vec![route(0, 1), route(1, 1)], now));
         assert!(s.apply(1, &vec![route(0, 1), route(1, 2)], now));
-        assert!(s.targets(now, 1401, |_| true).is_empty());
-        assert_eq!(s.targets(now, 100, |id| id == 2), vec![2]);
+        assert!(s.targets(now, 1401, |_| Some(1400)).is_none());
+        assert_eq!(
+            s.targets(now, 100, |id| (id == 2).then_some(1400)),
+            Some((2, None))
+        );
     }
 }

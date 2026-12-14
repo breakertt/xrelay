@@ -15,7 +15,7 @@ It does not inspect website flows inside a QUIC connection or select Internet ex
 
 ## Requirements
 
-- Linux, Rust through rustup, and access to Cargo dependencies.
+- Linux. Source builds require Rust 1.98 or later, Cargo dependencies, GCC, Clang with BPF support, and Linux headers.
 - The same 32-byte random key and UDP payload budget on the client and landing.
 - A separate 32-byte random key on the client and all relays.
 - A local QUIC application and an endpoint UDP service.
@@ -82,12 +82,12 @@ The client accepts one through eight groups and at most 24 configured entries.
 Each group must have a distinct name with one through 64 bytes.
 `max_active_groups` optionally limits the selected group count. Its default permits all configured groups.
 
-xrelay uses adaptive round-robin across admitted groups.
+xrelay estimates the arrival time of each datagram on the admitted paths.
 For one active group with standby paths, set `max_active_groups` to `1`.
 The client requires `relay_key_file` for every entry.
 
 Each group has one primary lane and at most one temporary overlap lane.
-Both directions rotate across groups. A temporary overlap copies only the datagram assigned to its own group.
+Each direction has its own path estimates. A temporary overlap copies only the datagram assigned to its own group.
 The client keeps a healthy primary for at least ten seconds.
 A challenger must improve its score by at least 15 percent for two seconds. Failure bypasses the hold time.
 
@@ -101,6 +101,13 @@ An additional group requires three successful probes and two seconds within all 
 | RTT difference from best | At most 20 ms | More than 30 ms |
 | Loss estimate | At most 0.05 | More than 0.10 |
 
+On long paths, a slower round trip can include a faster return path.
+If the best path has at least 150 ms RTT, the client can admit a second path with a larger RTT difference.
+This requires multiple permitted groups, duplicate suppression and repair support on all candidates.
+The RTT limits then increase to 125 ms for admission and 160 ms for removal.
+The score limits increase to `best * 1.70 + 5 ms` and `best * 1.95 + 5 ms`, respectively.
+The loss limits and hold times stay the same.
+
 Three missed baseline health probes remove a lane immediately. A group without a usable lane leaves immediately.
 When no group meets the admission thresholds, the best usable group provides the initial fallback.
 If only one group carries traffic, a replacement normally needs a 15 percent advantage for two seconds.
@@ -110,18 +117,17 @@ The hold never keeps a lane that fails the current size or eligibility checks.
 Cold startup can select one group after its first 1232-byte round-trip probe. It does not wait for multi-group admission.
 These thresholds express route quality. They do not estimate path capacity.
 
-A generation identifies the complete schedule: groups, primary lanes, overlap lanes, and verified payload ceilings.
+A generation identifies an ordered list of groups and their primary lanes.
 An exact retry repeats its acknowledgement. It does not restart timers or renew a replayed binding lease.
 Different contents under the same generation fail. A stale acknowledgement cannot replace a newer pending schedule.
-When the landing first applies the schedule, it starts its one-second overlap deadline.
-The client starts its own deadline on the first matching acknowledgement.
-Both endpoints expire overlaps without another control message. Binding and lane health expiry take precedence.
+When a group changes its primary lane, each endpoint keeps its previous primary for up to one second.
+When the landing applies the schedule, it starts this interval. The client starts it on the first matching acknowledgement.
+Changes to other groups do not extend this interval. Binding and lane health expiry take precedence.
 
-Control registration, selection, and retirement use a 1232-byte encrypted datagram, independent of the configured payload ceiling.
+Registration and selection use a 1232-byte encrypted datagram, independent of the configured payload ceiling.
 Only size probes can exceed that control budget.
-The maximum schedule, with eight groups and two lanes per group, fits the control budget.
-The control packet contains no second copy of the lane list.
-When membership, overlap, or verified ceilings change, the client sends a schedule update.
+The maximum schedule contains eight pairs of group and lane IDs.
+Overlap expiry and payload ceiling changes require no schedule update.
 
 Each lane has a connected UDP socket with an OS-assigned ephemeral source port.
 A new lane must complete authentication and fresh qualification.
@@ -133,8 +139,10 @@ The client normally retries an unacknowledged selection after three seconds.
 Active sessions expand one socket per second, up to 24 steady lanes.
 `max_lanes_per_entry` is a ceiling. It does not reserve that many lanes for every entry.
 The server permits 32 bindings per session. Eight slots remain available for replacement.
-An active pool attempts an unselected-lane replacement every 30 seconds.
-The client sends authenticated retirement for a removed lane. Its binding slot stays reserved until acknowledgement or the ordinary 60-second lease expires.
+An active pool compares the existing lanes. It does not change source ports periodically to sample new ECMP paths.
+The client lists retired lane IDs in probes on the remaining lanes. The server removes those bindings from the same session.
+The client reserves each port and binding slot until a matching Pong acknowledges the removal or the 60-second lease expires.
+
 After 60 seconds without business traffic, the pool shrinks to one lane per retained resolved address.
 Active primary probes use 0.7 to 1.3-second intervals. Candidates and idle sessions use 10 to 20-second intervals.
 New lanes use the fast interval until they have three samples. Failure recovery and candidate promotion trigger fast probes.
@@ -149,7 +157,7 @@ xrelay does not inspect encrypted inner flows. The `deduplicate: false` option p
 
 If both endpoints discard duplicates, probes and Pongs can carry delivery reports inside the existing encrypted control packets.
 Each report contains up to 16 recent fingerprints and their ages. Each lane uses its own authentication token as the SipHash key.
-Business datagrams keep their original bytes and size. Older endpoints omit the reports and use probe measurements.
+Business datagrams keep their original bytes and size.
 
 Each lane retains at most 512 outgoing fingerprints and 4096 incoming fingerprints.
 Reports cover packets between 30 ms and three seconds old.
@@ -166,11 +174,32 @@ Each update also sets `history_ms` to `0.75 * history_ms + 50 * loss` with the c
 This lane history expires after 90 seconds without an update or on a new binding.
 
 At 25 percent estimated business loss or 150 ms excess delay, the client accelerates standby probes for four seconds.
-During recovery and QUIC startup, selection retries use four times the estimated RTT, between 0.5 and three seconds.
+During recovery or QUIC startup, the client retries selection after four times the estimated RTT, between 0.5 and three seconds.
+If the last usable path fails before acknowledgement, the client retries immediately.
 Switching groups does not send extra copies through the previous primary.
-The server echoes the `rescue` field for older clients but ignores it for forwarding.
 
-### Delayed repair copies
+### Arrival time and packet order
+
+With duplicate suppression and multiple active groups, each endpoint sends a timing probe on each primary lane.
+The interval is 120 ms at startup and during traffic. After four rounds, idle paths use 900 ms.
+The receiver compares probes from the same round. The difference cancels a constant clock offset between the endpoints.
+The sender estimates the queue time from packet sizes and the arrival intervals of large datagrams.
+These intervals do not measure spare capacity on a shared link.
+Without fresh feedback from all active paths, the sender uses round-robin.
+
+An encrypted table carries up to 64 keyed fingerprints and the original path of each datagram.
+Each fingerprint uses four bytes. The table uses three bits per path selection before serialization.
+The sender transmits the table before the data on up to two paths in the batch.
+The receiver uses the fingerprints only for order. It checks the full datagram for duplicates.
+
+The receiver waits up to 8 ms for a missing table, or 88 ms with more than two queued packets.
+For a gap in a known sequence, it normally waits up to 88 ms.
+If later originals arrive on each missing path, it can skip the gap after 8 ms.
+For up to two queued packets, a missing table can also shorten a gap of one or two positions to 8 ms.
+The receiver checks these deadlines on each pass through the event loop.
+Queue pressure or a schedule change can release data earlier. Packets can still arrive out of order.
+
+### Repair copies
 
 Both endpoints must support repair and discard duplicates. The client must permit at least two groups.
 An authenticated probe authorizes a repair path and supplies its group, score and timeout. The Pong confirms support.
@@ -178,23 +207,31 @@ The original datagram still requires an acknowledged schedule. A repair can use 
 Each path must have a valid binding and a verified payload ceiling large enough for the datagram.
 
 Each receiver batches up to 16 keyed fingerprints for eight milliseconds, with a limit of 32 fingerprints per lane per second.
-An encrypted receipt uses 68 bytes plus eight bytes per fingerprint. Each binding has an independent receipt sequence.
+An encrypted receipt uses at most 228 bytes. Each binding has an independent receipt sequence.
 The receiver accepts each of the last 64 receipt sequence numbers once, in any order.
 Receipts confirm arrival at the relay endpoint. They do not confirm application processing or renew a binding.
 
 Each session tracks up to 16 original datagrams per direction per second, with at most 16 outstanding.
 The first timeout uses the RTT plus the largest of four times the deviation, 25 percent of RTT and 30 ms.
 Timeouts range from 60 to 650 ms. A client QUIC v1 Initial can use a second group immediately.
+After a pause of at least 4 ms, the sender can also copy the first datagram immediately on high-delay paths.
+These extra burst copies have a payload budget of five percent. The same tracking limits apply.
 If no receipt arrives, the sender can try a third group after the second path's timeout.
 Each datagram expires after 1.4 seconds. The sender skips datagrams that already have an overlap copy.
-Health counters include `confirmed`, `repairs`, `repair_bytes` and `receipt_bytes`. The last three counters measure outgoing traffic.
+
+When the fastest path changes, each sender examines up to 256 recent datagrams.
+If a copy can arrive more than 4 ms earlier, the sender can use the new path for it.
+The sender limits each change to 96 copies.
+These copies have a separate five percent payload budget with a maximum credit of 96 KiB.
+Each copy carries its original sequence in a separate encrypted table.
+Health counters include `confirmed`, `repairs`, `repair_bytes`, `receipt_bytes`, `early_copies`, `handoff_copies`, `order_timeouts` and `timing_samples`.
 
 ## Address lifecycle
 
 Each hostname has one resolver worker. The worker refreshes every 30 seconds after its previous lookup completes.
 There are at most 24 client workers and eight relay workers. A stalled lookup does not block forwarding or another configured entry.
 Failed or empty answers retain the last successful result. Each failure produces one error per lookup, with no forwarding-loop retries.
-Lookup identities reject late answers. Resolver ordering never identifies a lane.
+Each worker delivers answers in lookup order. The position of an address in an answer never identifies a lane.
 
 A and AAAA addresses remain separate lanes in their configured machine group.
 The resolver retains both address families before it applies the 32-address limit.
@@ -210,7 +247,7 @@ A working old lane stays available until its replacement qualifies and the ackno
 The relay keeps each existing binding on its original landing destination during renewal.
 A successful answer can withdraw one address family. That listener rejects new bindings and drains its old destinations without extending their deadlines.
 A failed lookup retains the previous answer. Address recovery advances the destination epoch.
-Encrypted relay replies report the current destination epoch and the old destination's absolute drain deadline.
+Encrypted relay replies report the current destination epoch and the remaining drain time in milliseconds.
 A new epoch makes the client prepare a new socket and complete both handshakes before selection.
 The client anchors the reported remaining drain time to its request start and never extends an existing deadline.
 
@@ -223,9 +260,18 @@ A different landing process has no replicated session state. Moving to that proc
 
 ## Authentication and NAT
 
+The client, relay and server must use the same protocol version.
+Version 2 uses Postcard for control messages, receipts, timing probes and order tables. It cannot exchange control messages with version 1.
 Control packets use XChaCha20-Poly1305 with a shared key, random extended nonces, and separate authenticated contexts for each direction.
-Registration requires an authenticated challenge and a response from the observed source tuple.
-The server reports that tuple. A changed NAT mapping requires a new challenge and resets the lane score.
+
+After relay authentication, a cold start needs three round trips to the landing for a datagram of up to 1232 bytes:
+
+1. The client sends a 1232-byte `Probe`. The landing returns a `Challenge` with a token and its configured budget.
+2. If the budgets match, the client returns the token in a new 1232-byte `Probe`. The landing binds the tuple and returns a `Pong`.
+3. The client acknowledges the `Pong` in `Select`. The landing checks the path and returns `Selected`.
+
+Until the client acknowledges a `Pong`, the landing includes the observed tuple in each `Pong`.
+A changed NAT mapping requires a new challenge and resets the lane score and MTU evidence.
 Control request sequences and selection generations reject replays. Data cannot renew or migrate a binding.
 Bindings expire after 60 seconds without authenticated control.
 
@@ -243,7 +289,6 @@ The client permits 16 sessions, including the warm spare, and 64 datagrams per p
 
 `budget` limits the **whole UDP payload**, including any application headers. The default is 1400 bytes.
 Both sides must use the same ceiling, from 1280 through 1452.
-Both endpoints need this version for per-lane MTU adaptation.
 For PPPoE MTU 1492, the ordinary UDP limits are 1464 bytes over IPv4 and 1444 bytes over IPv6.
 The 1452-byte configuration ceiling still bounds IPv4 on that path.
 
@@ -259,8 +304,9 @@ A Pong has exactly the request length. The next authenticated control reports th
 The landing raises qualification only with that specific Pong's receipt. A local withdrawal clears pending Pong evidence.
 An unchanged current qualification needs no new handshake. An unsuccessful upward Pong preserves a smaller qualified ceiling.
 One-way receipt of a large probe does not qualify downlink traffic.
-Authenticated schedules carry per-lane ceilings. Both endpoints also enforce each current binding's qualification, even with an older schedule.
-Round-robin and overlap copies use only lanes that can carry the complete datagram.
+Each endpoint uses the current payload ceiling of each binding.
+After a larger probe raises a selected lane's ceiling, the client immediately sends a baseline probe to acknowledge the Pong.
+The scheduler uses only lanes that can carry the complete datagram, including overlap copies.
 A large queue head cannot block a later datagram that fits.
 
 At startup, a QUIC v1 Initial can exceed the 1232-byte baseline.
@@ -336,7 +382,7 @@ python3 tests/scenarios.py run --binary /path/to/xrelay --key /path/to/key \
 ```
 
 The harness uses seeded loss and delay, waits for qualified lanes, and checks NAT rebinding, MTU fallback, and a 400ms RTT.
-It also checks source port exploration, idle probe frequency, pool shrinkage, and idle resume.
+It also checks source port stability, idle probe frequency, pool shrinkage, and idle resume.
 Add `--server6 '[IPV6]:443'` to check separate IPv4 and IPv6 lanes.
 Long remote runs belong in tmux. JSON logs expose lane creation, observed mappings, probes, schedules, exclusion reasons, and counters.
 `raw_rtt_ms` records each probe sample. `rtt_ms` records its EWMA. These values measure control round trips, not HTTP latency.
@@ -369,8 +415,6 @@ On each relay, create `/etc/xrelay/relay.json`. Replace the interface name, land
 ```json
 {
   "key_file": "/etc/xrelay/relay.key",
-  "object": "/opt/xrelay/relay.o",
-  "pin_directory": "/sys/fs/bpf/xrelay",
   "interfaces": ["eth0"],
   "endpoints": [
     {
@@ -396,11 +440,10 @@ Without `source`, the route selects an assigned source address on a configured i
 The optional `source` pins an assigned address in the listener's family. An unavailable pinned address rejects new bindings.
 A relay can use one interface for both directions.
 Attach XDP to every interface that receives client or landing packets.
-The process requires root, a mounted bpffs, `bpftool`, `ip`, and `timeout` in its PATH.
+The relay requires root, kernel support for XDP BPF links, and `timeout` in its PATH.
 The driver must support native XDP, multi-buffer XDP, and XDP redirect. If an interface already has an XDP program, startup fails.
 
-Build the [Rust binary and BPF object](#service-setup-health-and-cleanup) together because they share a map ABI.
-Use a pin path without periods. Some versions of libbpf change `.` to `_` in the path.
+The executable includes the XDP program. The relay loads it directly into the kernel without `bpftool` or a bpffs mount.
 
 Configure routes, neighbors, and IPv4/IPv6 forwarding before startup. The process does not change host routing or firewall rules.
 FIB lookup enforces the route, forwarding setting, and output MTU. Unresolved neighbors cause packet loss until normal neighbor discovery completes.
@@ -421,7 +464,7 @@ A bounded nonce cache prevents a captured Hello from consuming many source tuple
 Shared-key holders remain trusted. Business payload authentication remains the QUIC application's responsibility.
 
 The clear eight-byte relay discriminator is `00 58 52 4c 59 01 00 00`.
-Only successfully decrypted control packets count as relay control.
+The relay discards malformed control messages after successful authentication.
 An admitted payload that starts with these bytes uses the reserved socket for unchanged forwarding.
 This rare userspace path also checks authorization expiry and the quota deadline.
 
@@ -444,40 +487,32 @@ The isolated veth tests do not establish virtio or provider billing behavior.
 `relay_stats.wire_bytes` counts XDP ingress plus egress bytes, including Ethernet headers, before redirect completion.
 It excludes the rare userspace collision path. It is diagnostic and is never added to vnStat totals.
 
-SIGINT and SIGTERM close the gate, detach only the program owned by this process, and remove its BPF pins.
-A crash leaves the attachment and pins in place. The kernel closes forwarding within three seconds.
-Startup takes an exclusive process lock and checks the saved program, map IDs, interface identities, and exact pin set.
-It closes the old gate and removes only verified owned attachments before it loads fresh empty maps.
-Every client tuple then needs fresh relay authentication and landing qualification.
-Unknown pins, missing ownership metadata, changed map IDs, and foreign attachments cause startup to fail without detaching them.
-The loaded map types, key sizes, value sizes, and capacities must match the userspace ABI before attachment and gate opening.
+The relay starts with empty maps and a closed quota gate.
+It checks the map types, key sizes, value sizes, and capacities before attachment.
 The flow key has 44 bytes and includes the authenticated ingress interface. The listener key has 24 bytes and includes the UDP port.
-Runtime ownership metadata resides outside bpffs and survives service restarts.
-If loading stops before ownership metadata exists, startup refuses that incomplete pin set. Inspect it before manual cleanup.
+
+The relay holds one BPF link per interface. It never pins the links, maps, or program.
+If attachment fails on one interface, the relay releases its earlier links. It never detaches another program.
+On process exit, even after SIGKILL, the kernel closes the descriptors and releases the links and maps.
+After a restart, every client tuple needs fresh relay authentication and landing qualification.
 
 ## Service setup, health, and cleanup
 
 Use one template for the `client`, `server`, and `relay` instances. Configuration resides at `/etc/xrelay/ROLE.json`.
 The client and landing share the application key. Each client and relay share the separate relay key.
 Restrict both key files and all configuration files to their service owner.
-The relay defaults to `/run/xrelay-relay` for its lock and ownership record.
-An explicit `runtime_directory` must remain available across restarts and match the service's writable paths.
-The template uses `RuntimeDirectoryPreserve=yes`, so systemd does not remove ownership records during crash recovery.
-Do not remove the lock file while a relay runs. The relay keeps the same lock inode across clean stops.
 
 Install the package from the [quick start](../README.md#quick-start) or build from source.
-For a source build, install Rust, GCC, Clang with BPF support, and Linux headers on each host.
+For a source build, install the [build tools](#requirements). Cargo compiles `bpf/relay.c` and embeds it in `xrelay`.
 Run these commands from the repository root:
 
 ```sh
 cargo build --release --locked --bin xrelay
-clang -O2 -g -target bpf -I"/usr/include/$(gcc -dumpmachine)" \
-  -c bpf/relay.c -o target/release/relay.o
 sudo ./xrelayctl setup target/release
 ```
 
-Setup installs the binary, object, quota helper, controller, and one systemd template.
-It reloads systemd and starts no service. It does not configure routes, firewall rules, bpffs, or quotas.
+Setup installs the binary, quota helper, controller, and one systemd template.
+It reloads systemd and starts no service. It does not configure routes, firewall rules, or quotas.
 Place the configuration and keys before starting the required role on each host:
 
 ```sh
@@ -488,8 +523,6 @@ sudo systemctl enable --now xrelay@client.service
 
 These commands belong on their respective hosts. They are not a three-role installation on the client.
 The template starts each role with an empty session table after a restart.
-`ExecStopPost` runs the same owned cleanup path after normal exit or a crash.
-If cleanup refuses foreign state, inspect the service journal. It never forcibly replaces the attachment.
 Use the same controller for service health:
 
 ```sh
@@ -498,11 +531,10 @@ sudo /opt/xrelay/xrelayctl health server
 sudo /opt/xrelay/xrelayctl health relay
 ```
 
-To stop a relay and check for leftover pins, run:
+To stop the relay and release its XDP links, run:
 
 ```sh
 sudo systemctl stop xrelay@relay.service
-sudo /opt/xrelay/xrelayctl cleanup relay
 ```
 
 Health rejects inactive services and snapshots older than 15 seconds.
@@ -510,7 +542,7 @@ Client and landing snapshots report selected group indices, active lanes, and du
 `effective_mtu` gives the minimum current payload ceiling across selected primary lanes.
 Relay health reports active bindings, the quota gate, denied packets, and forwarding errors.
 Snapshots contain no keys, control tokens, or business payloads.
-The service journal retains the detailed schedule and path measurements.
+In the client journal, `selected.groups` lists `[group, lane]` pairs. The `probe` event reports the current `verified` ceiling for each lane.
 A process restart recreates upstream sockets. Existing QUIC sessions can require reconnection.
 
 ### Isolated verification
@@ -525,7 +557,7 @@ The [XDP runner](../scripts/test-xdp.sh) builds the probes and starts each suite
 | `address-lifecycle` | Address and DNS changes, failed lookups, and a stable upstream socket |
 | `address-lifecycle client-source` | IPv4 and IPv6 client source replacement |
 | `path-mtu` | Live MTU changes, fragment captures, and QUIC transfers |
-| `lifecycle` | Restart, locking, foreign pins, quota failure, and unrelated UDP 8443 traffic |
+| `lifecycle` | Restart, link and map release, foreign programs and pins, quota failure, and unrelated UDP 8443 traffic |
 
 On the guest, run this command from the repository root:
 
@@ -533,8 +565,8 @@ On the guest, run this command from the repository root:
 bash scripts/test-xdp.sh
 ```
 
-The runners refuse host mount and network namespaces. Cleanup removes test processes, namespaces, XDP attachments, and the private bpffs mount.
-The directory retains the logs. For `lifecycle`, an optional incompatible `old-relay.o` in that directory tests ABI rejection before attachment.
+The runners refuse host mount and network namespaces. Cleanup removes test processes, namespaces, and XDP attachments.
+Only the `lifecycle` test mounts a private bpffs to check that the relay leaves an unrelated pin intact.
 On a disposable guest, `XRELAY_TEST_SYSTEMD=1` in the inner shell adds a temporary systemd unit to the `lifecycle` test.
 It checks automatic restart and stop cleanup.
 Run `python3 tests/quota_check.py` to check missing counters, stale counters, month rollover, and firewall quota state.

@@ -56,9 +56,11 @@ def mtu(size):
 
 
 def qualified(name, ceiling, since=0, session=None):
-    return any(e.get('event') == 'selected' and (session is None or e.get('session') == session)
-               and any(r[1][1] == ceiling for r in e['groups'])
-               for e in events(name)[since:])
+    log = events(name)
+    selected = {tuple(e['session']): e['lanes'] for e in log if e.get('event') == 'selected'}
+    return any(e.get('event') == 'probe' and (session is None or e['session'] == session)
+               and e['lane'] in selected.get(tuple(e['session']), ()) and e['verified'] == ceiling
+               for e in log[since:])
 
 
 def config(name, value):
@@ -72,8 +74,8 @@ try:
         (ROOT / key).write_bytes(os.urandom(32))
     for ns, dev in [(CLIENT, 'cr'), (RELAY, 'rc'), (RELAY, 'rs'), (LANDING, 'sr')]:
         spawn(ns, 'capture-' + ns + '-' + dev, 'tcpdump', '-U', '-n', '-i', dev, '-w', ROOT / (ns + '-' + dev + '.pcap'))
-    relay_config = dict(key_file=str(ROOT/'relay-key'), object=str(ROOT/'relay.o'),
-                        pin_directory=str(ROOT/'bpf/relay'), interfaces=['rc','rs'], quota_command=['true'],
+    relay_config = dict(key_file=str(ROOT/'relay-key'),
+                        interfaces=['rc','rs'], quota_command=['true'],
                         endpoints=[dict(listen='192.0.2.1:443',upstream='10.242.0.2:443'),
                                    dict(listen='[fd42:248::1]:443',upstream='[fd42:242::2]:443')])
     spawn(RELAY, 'relay', ROOT/'xrelay', 'relay', config('relay', relay_config))
@@ -211,8 +213,8 @@ for phase,limit in phases:
     time.sleep(1)
     assert q.poll() is None
     live_session=[e['session'] for e in events('client-quic') if e.get('event') == 'claim'][-1]
-    wait(lambda: any(e.get('event') == 'selected' and e.get('session') == live_session
-                     and e['groups'][0][1][1] > 1232 for e in events('client-quic')),20)
+    wait(lambda: any(e.get('event') == 'probe' and e.get('session') == live_session
+                     and e['verified'] > 1232 for e in events('client-quic')),20)
     mark=len(events('client-quic'));mtu(1280)
     wait(lambda: qualified('client-quic',1232,mark,live_session),15)
     def stats():

@@ -303,13 +303,21 @@ def run(args):
 
     c=Client(args,'pool',[args.server],k=1,pool=3)
     try:
+        # Qualification alternates three baseline samples with size probes.
+        deadline=time.monotonic()+15
+        while True:
+            probes=[e for e in c.events() if e.get('event')=='probe']
+            if sum(e['size']==1232 for e in probes)>=3:
+                break
+            assert time.monotonic()<deadline, 'warm lane did not qualify'
+            time.sleep(.03)
         time.sleep(21)
-        idle_probes=sum(e.get('event')=='probe' for e in c.events())
+        idle_probes=sum(e.get('event')=='probe' for e in c.events())-len(probes)
         assert 1<=idle_probes<=3, 'warm idle probing is too frequent'
         c.traffic(1050,.03,settle=1)
         ports=[e['local'] for e in c.events() if e.get('event')=='lane']
         record('source-ports',dict(sockets=len(ports),unique_ports=len(set(ports)),warm_idle_probes_21s=idle_probes))
-        assert len(ports)>=4 and len(set(ports))==len(ports), 'pool did not expand and explore'
+        assert len(ports)==len(set(ports))==4, 'expected three stable active ports and one warm spare'
         time.sleep(66)
         stats=[e for e in c.events() if e.get('event')=='stats']
         assert stats[-1]['lanes']==2 and stats[-1]['sessions']==2, 'idle pool must retain one application lane and one warm spare'

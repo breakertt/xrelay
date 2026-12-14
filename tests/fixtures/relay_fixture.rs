@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "../../src/relay_protocol.rs"]
 mod relay_protocol;
+#[path = "../../src/wire.rs"]
+mod wire;
 use anyhow::Result;
 use relay_protocol::{Destination, RelayServer, RelayTuple};
 use std::{
@@ -37,8 +39,8 @@ fn main() -> Result<()> {
                 local: front.local_addr()?,
                 interface: 1,
             };
-            if auth.authentic(&bytes[..size]) {
-                if let Some((response, _)) = auth.handle_at(&bytes[..size], tuple, now, |tuple| {
+            if let Some(request) = auth.authenticate(&bytes[..size]) {
+                if let Some(response) = auth.handle_at(request, tuple, now, |tuple| {
                     if let std::collections::hash_map::Entry::Vacant(entry) = bindings.entry(tuple)
                     {
                         let socket = UdpSocket::bind(local).ok()?;
@@ -47,7 +49,7 @@ fn main() -> Result<()> {
                         entry.insert((socket, now + Duration::from_secs(60)));
                     }
                     bindings.get_mut(&tuple)?.1 = now + Duration::from_secs(60);
-                    Some(Destination(1, remote, None))
+                    Some(Destination(1, None))
                 }) {
                     front.send_to(&response, peer)?;
                 }

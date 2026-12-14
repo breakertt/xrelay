@@ -10,18 +10,13 @@ work=$(realpath "$1")
 export PATH="${BPFTOOL_DIRECTORY:-$work}:$PATH"
 run="$work/run-$(date -u +%Y%m%dT%H%M%S)-$$"
 mkdir "$run"
-mkdir "$run/bpf"
-mount -t bpf bpf "$run/bpf"
 client="xrc-$$"; relay="xrr-$$"; server="xrs-$$"
 namespaces=(); pids=()
 cleanup() {
     rc=$?; trap - EXIT
-    ip netns exec "$relay" bpftool -j map dump pinned "$run/bpf/relay/maps/stats" > "$run/stats-final.json" 2>/dev/null || true
-    ip netns exec "$relay" bpftool -j map dump pinned "$run/bpf/relay/maps/flows" > "$run/flows-final.json" 2>/dev/null || true
     for pid in "${pids[@]}"; do kill -CONT "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true; done
     for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
     for ns in "${namespaces[@]}"; do ip netns del "$ns"; done
-    umount "$run/bpf"
     echo "exit=$rc results=$run"
     exit "$rc"
 }
@@ -55,17 +50,17 @@ ip -n "$client" link set cr xdpdrv obj "$run/pass.o" sec xdp.frags
 ip -n "$server" link set sr xdpdrv obj "$run/pass.o" sec xdp.frags
 head -c 32 /dev/urandom > "$run/key"
 printf 'allow\n' > "$run/gate"
-python3 - "$run" "$work" "$$" <<'PY'
+python3 - "$run" <<'PY'
 import json,sys
 from pathlib import Path
-r,w=sys.argv[1:3]
+r=sys.argv[1]
 endpoints=[
     dict(listen='10.241.0.1:443',source='10.242.0.1',upstream='10.242.0.2:443'),
     dict(listen='[fd42:241::1]:5443',source='fd42:242::1',upstream='[fd42:242::2]:9443'),
     dict(listen='10.241.0.10:5443',source='10.241.0.10',upstream='10.241.0.9:9443'),
 ]
-Path(r+'/relay.json').write_text(json.dumps(dict(key_file=r+'/key',object=w+'/relay.o',
-    pin_directory=r+'/bpf/relay',interfaces=['rc','rs'],runtime_directory=r+'/owner',
+Path(r+'/relay.json').write_text(json.dumps(dict(key_file=r+'/key',
+    interfaces=['rc','rs'],
     quota_command=['grep','-qx','allow',r+'/gate'],endpoints=endpoints)))
 PY
 cat > "$run/echo.py" <<'PY'
@@ -112,13 +107,15 @@ results=[json.loads(line) for line in open(sys.argv[1])]
 assert len(results)==1 and results[0]['bytes']==4194304 and len(results[0]['sha256'])==64, results
 print('PASS actual client/landing QUIC 4194304 bytes',results[0]['sha256'])
 PYCHECK
-ip netns exec "$relay" bpftool -j map dump pinned "$run/bpf/relay/maps/stats" > "$run/stats.json"
+for map in stats flows; do
+    id=$(python3 "$work/tests/bpf_map.py" "$daemon" "$map")
+    bpftool -j map dump id "$id" > "$run/$map.json"
+done
 kill -TERM "$daemon"; wait "$daemon"; unset 'pids[1]'
-[[ ! -e $run/bpf/relay ]]
 ip -n "$relay" -j link show > "$run/links-after.json"
 python3 - "$run/links-after.json" <<'PY'
 import json,sys
 assert all(not i.get('xdp',{}).get('attached') for i in json.load(open(sys.argv[1])))
 PY
 cat "$run/ipv4.log" "$run/same-port.log" "$run/ipv6.log" "$run/hairpin.log" "$run/lifecycle.log" "$run/unrelated-port.log"
-echo 'PASS XDP namespaces, map counters, SIGTERM detach and pin cleanup'
+echo 'PASS XDP namespaces, map counters and SIGTERM detach'

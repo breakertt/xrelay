@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from bpf_map import map_id
 
 ROOT = Path(sys.argv[1])
 CLIENT, RELAY, LANDING = sys.argv[2:5]
@@ -55,7 +56,7 @@ def address(ns, action, dev, v4, v6):
 
 
 def maps(name):
-    raw = command(RELAY, 'bpftool', '-j', 'map', 'dump', 'pinned', ROOT / 'bpf/relay/maps' / name)
+    raw = command(RELAY, 'bpftool', '-j', 'map', 'dump', 'id', map_id(daemon.pid, name))
     (ROOT / (name + '-snapshot.json')).write_text(raw)
     return json.loads(raw)
 
@@ -174,7 +175,7 @@ while True:
    print(json.dumps(dict(peer=peer,payload=data.hex())),flush=True);key.fileobj.sendto(data,peer)
 ''')
     raw_echo = spawn(LANDING, 'raw-echo', 'python3', ROOT / 'echo.py')
-    relay_config = dict(key_file=str(ROOT/'relay-key'), object=str(ROOT/'relay.o'), pin_directory=str(ROOT/'bpf/relay'), interfaces=['rc','rs'], quota_command=['true'], endpoints=[dict(listen='0.0.0.0:443',upstream='landing.example.net:443'),dict(listen='[::]:443',upstream='landing.example.net:443')])
+    relay_config = dict(key_file=str(ROOT/'relay-key'), interfaces=['rc','rs'], quota_command=['true'], endpoints=[dict(listen='0.0.0.0:443',upstream='landing.example.net:443'),dict(listen='[::]:443',upstream='landing.example.net:443')])
     (ROOT/'relay.json').write_text(json.dumps(relay_config))
     daemon = spawn(RELAY, 'relay', ROOT/'xrelay', 'relay', ROOT/'relay.json')
     wait(lambda: any(e.get('event') == 'relay_dns' for e in events('relay')), 10)

@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build static binaries, the XDP object and Debian packages
+      - name: Build static binaries with embedded XDP and Debian packages
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           version="0.0.0+git.${GITHUB_SHA:0:12}"

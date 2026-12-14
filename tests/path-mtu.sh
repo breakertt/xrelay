@@ -23,15 +23,12 @@ cleanup() {
         if ((${#owned[@]})); then kill -KILL "${owned[@]}" 2>/dev/null || true; fi
         ip netns del "$ns"
     done
-    umount "$work/bpf"
     echo "exit=$rc results=$work"
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir "$work/bpf"
-mount -t bpf bpf "$work/bpf"
 for ns in "$client" "$relay" "$landing"; do ip netns add "$ns"; namespaces+=("$ns"); ip -n "$ns" link set lo up; done
 ip -n "$client" link add cr type veth peer name rc netns "$relay"
 ip -n "$relay" link add rs type veth peer name sr netns "$landing"

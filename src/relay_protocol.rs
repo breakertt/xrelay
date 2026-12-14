@@ -1,9 +1,5 @@
-use anyhow::{ensure, Result};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    XChaCha20Poly1305, XNonce,
-};
-use rand::{rngs::OsRng, RngCore};
+use crate::wire::Wire;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -14,10 +10,9 @@ use std::{
 const MAGIC: &[u8; 8] = b"\x00XRLY\x01\x00\x00";
 const WIRE_SIZE: usize = 256;
 
-/// Current destination epoch, this binding's destination, and absolute server-monotonic
-/// drain deadline plus remaining milliseconds. Clients anchor the remainder to request start.
+/// Destination epoch and remaining drain time in milliseconds, relative to request start.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Destination(pub u64, pub SocketAddr, pub Option<(u64, u32)>);
+pub(crate) struct Destination(pub u64, pub Option<u16>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RelayTuple {
@@ -36,126 +31,87 @@ impl From<SocketAddr> for RelayTuple {
     }
 }
 
+type Token = [u8; 16];
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-enum RelayMessage {
-    Hello {
-        challenge: [u8; 16],
-        issued: u64,
-    },
-    Challenge {
-        challenge: [u8; 16],
-        token: [u8; 16],
-    },
-    Confirm {
-        challenge: [u8; 16],
-    },
-    Ready {
-        #[serde(rename = "c")]
-        challenge: [u8; 16],
-        #[serde(rename = "d")]
-        destination: Destination,
-    },
+enum Request {
+    Hello(Token, u64),
+    Confirm(Token),
 }
 
-struct RelayCodec(XChaCha20Poly1305);
-
-enum ClientStage {
-    Idle,
-    Hello([u8; 16]),
-    Confirm([u8; 16]),
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Reply {
+    Challenge(Token, Token),
+    Ready(Token, Destination),
 }
+
+struct RelayCodec(Wire);
+pub(crate) struct Authenticated(Vec<u8>);
 
 pub(crate) struct RelayClient {
     codec: RelayCodec,
-    stage: ClientStage,
+    request: Option<Request>,
     next: Instant,
     started: Instant,
-    issued: u64,
     valid_until: Instant,
     epoch: Option<u64>,
-    drain: Option<Instant>,
+    pub drain_until: Option<Instant>,
 }
 
 impl RelayClient {
     pub(crate) fn new(key: &[u8; 32], now: Instant) -> Self {
         Self {
             codec: RelayCodec::new(key),
-            stage: ClientStage::Idle,
+            request: None,
             next: now,
             started: now,
-            issued: unix_seconds(),
             valid_until: now,
             epoch: None,
-            drain: None,
+            drain_until: None,
         }
     }
     pub(crate) fn restart(&mut self, now: Instant) {
-        self.stage = ClientStage::Idle;
+        self.request = None;
         self.next = now;
         self.valid_until = now;
     }
     pub(crate) fn authorized(&self, now: Instant) -> bool {
-        now < self.valid_until && self.drain.is_none_or(|at| now < at)
-    }
-    pub(crate) fn drain_until(&self) -> Option<Instant> {
-        self.drain
+        now < self.valid_until && self.drain_until.is_none_or(|at| now < at)
     }
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Vec<u8>> {
         if now < self.next {
             return None;
         }
-        if !matches!(self.stage, ClientStage::Idle)
-            && now.duration_since(self.started) >= Duration::from_secs(9)
-        {
-            self.stage = ClientStage::Idle;
+        if now.duration_since(self.started) >= Duration::from_secs(9) {
+            self.request = None;
         }
-        if matches!(self.stage, ClientStage::Idle) {
-            let mut nonce = [0; 16];
-            OsRng.fill_bytes(&mut nonce);
-            self.stage = ClientStage::Hello(nonce);
+        let request = self.request.get_or_insert_with(|| {
             self.started = now;
-            self.issued = unix_seconds();
-        }
-        let msg = match self.stage {
-            ClientStage::Hello(challenge) => RelayMessage::Hello {
-                challenge,
-                issued: self.issued,
-            },
-            ClientStage::Confirm(challenge) => RelayMessage::Confirm { challenge },
-            ClientStage::Idle => unreachable!(),
-        };
+            Request::Hello(rand::random(), unix_seconds())
+        });
         self.next = now + Duration::from_secs(1);
-        self.codec.seal(&msg, false).ok()
+        self.codec.seal(request, false).ok()
     }
     pub(crate) fn receive(&mut self, packet: &[u8], now: Instant) -> bool {
-        if !packet.starts_with(MAGIC) {
-            return false;
-        }
-        let Some(message) = self.codec.open(packet, true) else {
+        let Some(plain) = self.codec.decrypt(packet, true) else {
             return false;
         };
-        match (&self.stage, Some(message)) {
-            (ClientStage::Hello(expected), Some(RelayMessage::Challenge { challenge, token }))
-                if *expected == challenge =>
+        match (&self.request, postcard::from_bytes(&plain)) {
+            (Some(Request::Hello(expected, _)), Ok(Reply::Challenge(nonce, token)))
+                if *expected == nonce =>
             {
-                self.stage = ClientStage::Confirm(token);
+                self.request = Some(Request::Confirm(token));
                 self.next = now;
             }
-            (
-                ClientStage::Confirm(expected),
-                Some(RelayMessage::Ready {
-                    challenge,
-                    destination,
-                }),
-            ) if *expected == challenge => {
-                self.stage = ClientStage::Idle;
-                if let Some((_, remaining)) = destination.2 {
-                    let until =
-                        self.started + Duration::from_millis(u64::from(remaining.min(60000)));
-                    self.drain = Some(self.drain.map_or(until, |old| old.min(until)));
-                } else if self.epoch.is_some_and(|epoch| epoch != destination.0) {
-                    let until = self.started + Duration::from_secs(60);
-                    self.drain = Some(self.drain.map_or(until, |old| old.min(until)));
+            (Some(Request::Confirm(expected)), Ok(Reply::Ready(token, destination)))
+                if *expected == token =>
+            {
+                self.request = None;
+                let changed = self.epoch.is_some_and(|epoch| epoch != destination.0);
+                if changed || destination.1.is_some() {
+                    let ms = destination.1.unwrap_or(60000).min(60000);
+                    let until = self.started + Duration::from_millis(ms.into());
+                    self.drain_until = Some(self.drain_until.map_or(until, |old| old.min(until)));
                 }
                 self.epoch = Some(destination.0);
                 self.valid_until = self.started + Duration::from_secs(55);
@@ -170,165 +126,126 @@ impl RelayClient {
 pub(crate) struct RelayServer {
     codec: RelayCodec,
     admission: Admission,
-    confirmed: HashMap<RelayTuple, ([u8; 16], Instant, Destination)>,
 }
 
 impl RelayServer {
     pub(crate) fn new(key: &[u8; 32]) -> Self {
         Self {
             codec: RelayCodec::new(key),
-            admission: Admission::new(),
-            confirmed: HashMap::new(),
+            admission: Admission::default(),
         }
     }
 
-    pub(crate) fn authentic(&self, packet: &[u8]) -> bool {
-        self.codec.open(packet, false).is_some()
+    // Only an authentication failure permits forwarding a marker collision.
+    pub(crate) fn authenticate(&self, packet: &[u8]) -> Option<Authenticated> {
+        self.codec.decrypt(packet, false).map(Authenticated)
     }
 
-    #[cfg(test)]
-    pub(crate) fn handle(
-        &mut self,
-        packet: &[u8],
-        source: SocketAddr,
-        now: Instant,
-    ) -> Option<(Vec<u8>, bool)> {
-        self.handle_with(packet, source, now, |_| true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn handle_with(
-        &mut self,
-        packet: &[u8],
-        source: SocketAddr,
-        now: Instant,
-        install: impl FnOnce(SocketAddr) -> bool,
-    ) -> Option<(Vec<u8>, bool)> {
-        self.handle_at(packet, source.into(), now, |tuple| {
-            install(tuple.peer).then_some(Destination(0, "127.0.0.1:443".parse().unwrap(), None))
-        })
-    }
     pub(crate) fn invalidate(&mut self, source: RelayTuple) {
-        self.confirmed.remove(&source);
-        self.admission.pending.remove(&source);
+        self.admission.replies.remove(&source);
     }
     pub(crate) fn handle_at(
         &mut self,
-        packet: &[u8],
+        Authenticated(plain): Authenticated,
         source: RelayTuple,
         now: Instant,
         install: impl FnOnce(RelayTuple) -> Option<Destination>,
-    ) -> Option<(Vec<u8>, bool)> {
-        self.confirmed.retain(|_, (_, expires, _)| *expires > now);
-        let message = match self.codec.open(packet, false)? {
-            RelayMessage::Hello { challenge, issued } => {
-                if unix_seconds().abs_diff(issued) > 10 {
-                    return None;
-                }
-                let token = self.admission.challenge(source, challenge, now)?;
-                (RelayMessage::Challenge { challenge, token }, false)
+    ) -> Option<Vec<u8>> {
+        let reply = match postcard::from_bytes(&plain).ok()? {
+            Request::Hello(nonce, issued) if unix_seconds().abs_diff(issued) <= 10 => {
+                let token = self.admission.challenge(source, nonce, now)?;
+                Reply::Challenge(nonce, token)
             }
-            RelayMessage::Confirm { challenge } => {
-                let repeated = self
-                    .confirmed
-                    .get(&source)
-                    .is_some_and(|(token, _, _)| *token == challenge);
-                if repeated {
-                    (
-                        RelayMessage::Ready {
-                            challenge,
-                            destination: self.confirmed[&source].2,
-                        },
-                        false,
-                    )
-                } else if self.admission.matches(source, challenge, now) {
-                    if self.confirmed.len() >= 1024 && !self.confirmed.contains_key(&source) {
-                        return None;
-                    }
-                    let destination = install(source)?;
-                    self.admission.confirm(source, challenge, now);
-                    self.confirmed.insert(
-                        source,
-                        (challenge, now + Duration::from_secs(10), destination),
-                    );
-                    (
-                        RelayMessage::Ready {
-                            challenge,
-                            destination,
-                        },
-                        true,
-                    )
-                } else {
-                    return None;
-                }
-            }
+            Request::Confirm(token) => self.admission.confirm(source, token, now, install)?,
             _ => return None,
         };
-        Some((self.codec.seal(&message.0, true).ok()?, message.1))
+        self.codec.seal(&reply, true).ok()
     }
 }
 
+/// One cached reply per tuple. A fresh Hello supersedes the previous
+/// exchange. A retry returns the same reply without changing its deadline.
+#[derive(Default)]
 struct Admission {
-    pending: HashMap<RelayTuple, ([u8; 16], [u8; 16], Instant)>,
-    seen: HashMap<[u8; 16], Instant>,
+    replies: HashMap<RelayTuple, (Reply, Instant)>,
+    seen: HashMap<Token, Instant>,
 }
 
 impl Admission {
-    fn new() -> Self {
-        Self {
-            pending: HashMap::new(),
-            seen: HashMap::new(),
-        }
-    }
     fn challenge(
         &mut self,
         source: impl Into<RelayTuple>,
-        nonce: [u8; 16],
+        nonce: Token,
         now: Instant,
-    ) -> Option<[u8; 16]> {
+    ) -> Option<Token> {
         let source = source.into();
-        self.pending.retain(|_, (_, _, expires)| *expires > now);
-        if let Some((old_nonce, token, _)) = self.pending.get(&source) {
-            if *old_nonce == nonce {
+        self.replies.retain(|_, (_, until)| now < *until);
+        let previous = self.replies.get(&source);
+        if let Some((Reply::Challenge(old, token), _)) = previous {
+            if *old == nonce {
                 return Some(*token);
             }
         }
-        self.seen.retain(|_, expires| *expires > now);
+        self.seen.retain(|_, until| now < *until);
         if self.seen.contains_key(&nonce) || self.seen.len() >= 8192 {
             return None;
         }
-        if self
-            .pending
-            .keys()
-            .filter(|s| s.peer.ip() == source.peer.ip())
-            .count()
-            >= 32
-            && !self.pending.contains_key(&source)
-        {
-            return None;
+        if !matches!(previous, Some((Reply::Challenge(..), _))) {
+            let pending = self
+                .replies
+                .iter()
+                .filter(|(_, (r, _))| matches!(r, Reply::Challenge(..)));
+            if pending.clone().count() >= 1024
+                || pending
+                    .filter(|(s, _)| s.peer.ip() == source.peer.ip())
+                    .count()
+                    >= 32
+            {
+                return None;
+            }
         }
-        if self.pending.len() >= 1024 && !self.pending.contains_key(&source) {
-            return None;
-        }
-        let mut token = [0; 16];
-        OsRng.fill_bytes(&mut token);
+        let token = rand::random();
         self.seen.insert(nonce, now + Duration::from_secs(30));
-        self.pending
-            .insert(source, (nonce, token, now + Duration::from_secs(10)));
+        self.replies.insert(
+            source,
+            (
+                Reply::Challenge(nonce, token),
+                now + Duration::from_secs(10),
+            ),
+        );
         Some(token)
     }
-    fn confirm(&mut self, source: impl Into<RelayTuple>, token: [u8; 16], now: Instant) -> bool {
-        let source = source.into();
-        if !self.matches(source, token, now) {
-            return false;
+
+    fn confirm(
+        &mut self,
+        source: RelayTuple,
+        token: Token,
+        now: Instant,
+        install: impl FnOnce(RelayTuple) -> Option<Destination>,
+    ) -> Option<Reply> {
+        let &(reply, until) = self.replies.get(&source)?;
+        if now >= until {
+            return None;
         }
-        self.pending.remove(&source);
-        true
-    }
-    fn matches(&self, source: impl Into<RelayTuple>, token: [u8; 16], now: Instant) -> bool {
-        self.pending
-            .get(&source.into())
-            .is_some_and(|(_, expected, expires)| *expected == token && now < *expires)
+        match reply {
+            Reply::Ready(old, _) if old == token => Some(reply),
+            Reply::Challenge(_, expected) if expected == token => {
+                if self
+                    .replies
+                    .values()
+                    .filter(|(r, t)| matches!(r, Reply::Ready(..)) && now < *t)
+                    .count()
+                    >= 1024
+                {
+                    return None;
+                }
+                let ready = Reply::Ready(token, install(source)?);
+                self.replies
+                    .insert(source, (ready, now + Duration::from_secs(10)));
+                Some(ready)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -341,54 +258,23 @@ fn unix_seconds() -> u64 {
 
 impl RelayCodec {
     fn new(key: &[u8; 32]) -> Self {
-        Self(XChaCha20Poly1305::new(key.into()))
+        Self(Wire::new(
+            key,
+            b"xrelay-relay-v2-client",
+            b"xrelay-relay-v2-server",
+        ))
     }
 
-    fn seal(&self, msg: &RelayMessage, server: bool) -> Result<Vec<u8>> {
-        let json = serde_json::to_vec(msg)?;
-        let mut plain = vec![0; WIRE_SIZE - 8 - 24 - 16];
-        ensure!(
-            json.len() + 2 <= plain.len(),
-            "relay control message too large"
-        );
-        OsRng.fill_bytes(&mut plain);
-        plain[..2].copy_from_slice(&(json.len() as u16).to_be_bytes());
-        plain[2..2 + json.len()].copy_from_slice(&json);
-        let mut nonce = [0; 24];
-        OsRng.fill_bytes(&mut nonce);
-        let aad = if server {
-            b"xrelay-relay-v1-server"
-        } else {
-            b"xrelay-relay-v1-client"
-        };
-        let encrypted = self
-            .0
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad })
-            .map_err(|_| anyhow::anyhow!("relay control encryption failed"))?;
-        Ok([MAGIC.as_slice(), &nonce, &encrypted].concat())
+    fn seal(&self, msg: &impl Serialize, server: bool) -> Result<Vec<u8>> {
+        let packet = self.0.seal(msg, server, Some(WIRE_SIZE - MAGIC.len()))?;
+        Ok([MAGIC.as_slice(), &packet].concat())
     }
 
-    fn open(&self, packet: &[u8], server: bool) -> Option<RelayMessage> {
-        if packet.len() != WIRE_SIZE || &packet[..8] != MAGIC {
+    fn decrypt(&self, packet: &[u8], server: bool) -> Option<Vec<u8>> {
+        if packet.len() != WIRE_SIZE {
             return None;
         }
-        let aad = if server {
-            b"xrelay-relay-v1-server"
-        } else {
-            b"xrelay-relay-v1-client"
-        };
-        let plain = self
-            .0
-            .decrypt(
-                XNonce::from_slice(&packet[8..32]),
-                Payload {
-                    msg: &packet[32..],
-                    aad,
-                },
-            )
-            .ok()?;
-        let len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
-        serde_json::from_slice(plain.get(2..2 + len)?).ok()
+        self.0.decrypt(packet.strip_prefix(MAGIC)?, server)
     }
 }
 
@@ -396,29 +282,61 @@ impl RelayCodec {
 mod tests {
     use super::*;
 
+    impl RelayCodec {
+        fn open<T: serde::de::DeserializeOwned>(&self, packet: &[u8], server: bool) -> Option<T> {
+            postcard::from_bytes(&self.decrypt(packet, server)?).ok()
+        }
+    }
+
+    impl Admission {
+        fn fresh(&mut self, source: impl Into<RelayTuple>, token: Token, now: Instant) -> bool {
+            let mut installed = false;
+            self.confirm(source.into(), token, now, |_| {
+                installed = true;
+                Some(Destination(1, None))
+            });
+            installed
+        }
+    }
+
+    impl RelayServer {
+        pub(crate) fn handle(
+            &mut self,
+            packet: &[u8],
+            source: SocketAddr,
+            now: Instant,
+        ) -> Option<(Vec<u8>, bool)> {
+            self.handle_with(packet, source, now, |_| true)
+        }
+
+        fn handle_with(
+            &mut self,
+            packet: &[u8],
+            source: SocketAddr,
+            now: Instant,
+            install: impl FnOnce(SocketAddr) -> bool,
+        ) -> Option<(Vec<u8>, bool)> {
+            let mut installed = false;
+            let reply =
+                self.handle_at(self.authenticate(packet)?, source.into(), now, |tuple| {
+                    installed = install(tuple.peer);
+                    installed.then_some(Destination(0, None))
+                })?;
+            Some((reply, installed))
+        }
+    }
+
     #[test]
     fn destination_report_fits_wire_and_epoch_change_requires_new_lane() {
         let now = Instant::now();
         let mut client = RelayClient::new(&[3; 32], now);
         let mut server = RelayServer::new(&[3; 32]);
         let source: SocketAddr = "192.0.2.1:1234".parse().unwrap();
-        let destination = Destination(
-            u64::MAX,
-            "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
-                .parse()
-                .unwrap(),
-            Some((u64::MAX, 60000)),
-        );
+        let destination = Destination(u64::MAX, Some(60000));
         let codec = RelayCodec::new(&[3; 32]);
         assert_eq!(
             codec
-                .seal(
-                    &RelayMessage::Ready {
-                        challenge: [255; 16],
-                        destination
-                    },
-                    true
-                )
+                .seal(&Reply::Ready([255; 16], destination), true)
                 .unwrap()
                 .len(),
             256
@@ -429,24 +347,23 @@ mod tests {
             let packet = server.handle_with(&hello, source, at, |_| true).unwrap().0;
             client.receive(&packet, at);
             let confirm = client.poll(at).unwrap();
-            let state = Destination(
-                epoch,
-                "192.0.2.2:443".parse().unwrap(),
-                (epoch == 2).then_some((60000, 30000)),
-            );
+            let state = Destination(epoch, (epoch == 2).then_some(30000));
             let ready = server
-                .handle_at(&confirm, source.into(), at, |_| Some(state))
-                .unwrap()
-                .0;
+                .handle_at(
+                    server.authenticate(&confirm).unwrap(),
+                    source.into(),
+                    at,
+                    |_| Some(state),
+                )
+                .unwrap();
             client.receive(&ready, at);
         }
-        assert!(client.drain_until().is_some());
-        assert_eq!(client.drain_until().unwrap(), now + Duration::from_secs(60));
+        assert_eq!(client.drain_until.unwrap(), now + Duration::from_secs(60));
     }
 
     #[test]
     fn relay_authentication_includes_local_destination() {
-        let mut admission = Admission::new();
+        let mut admission = Admission::default();
         let now = Instant::now();
         let first = RelayTuple {
             peer: "192.0.2.1:1234".parse().unwrap(),
@@ -458,34 +375,53 @@ mod tests {
             ..first
         };
         let token = admission.challenge(first, [1; 16], now).unwrap();
-        assert!(!admission.confirm(second, token, now));
-        assert!(admission.confirm(first, token, now));
+        assert!(!admission.fresh(second, token, now));
+        assert!(admission.fresh(first, token, now));
     }
 
     #[test]
     fn control_packets_are_encrypted_and_direction_bound() {
         let codec = RelayCodec::new(&[3; 32]);
-        let msg = RelayMessage::Hello {
-            challenge: [7; 16],
-            issued: unix_seconds(),
-        };
+        let msg = Request::Hello([7; 16], unix_seconds());
         let packet = codec.seal(&msg, false).unwrap();
         assert_eq!(&packet[..8], MAGIC);
         assert!(!packet.windows(16).any(|w| w == [7; 16]));
         assert_eq!(codec.open(&packet, false), Some(msg));
-        assert_eq!(codec.open(&packet, true), None);
+        assert_eq!(codec.open::<Reply>(&packet, true), None);
+    }
+
+    #[test]
+    fn authenticated_malformed_packets_are_not_marker_collisions() {
+        let key = [3; 32];
+        let codec = RelayCodec::new(&key);
+        let mut server = RelayServer::new(&key);
+        let mut client = RelayClient::new(&key, Instant::now());
+        let now = Instant::now();
+        let peer: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        // No request or reply has discriminant 42.
+        let mut packet = codec.seal(&42u8, false).unwrap();
+        let request = server.authenticate(&packet).expect("authenticated control");
+        assert!(server
+            .handle_at(request, peer.into(), now, |_| panic!())
+            .is_none());
+        assert!(client.receive(&codec.seal(&42u8, true).unwrap(), now));
+        assert!(!client.authorized(now));
+        packet[WIRE_SIZE - 1] ^= 1;
+        assert!(server.authenticate(&packet).is_none());
+        assert!(!client.receive(&packet, now));
     }
 
     #[test]
     fn tampered_and_wrong_key_packets_are_rejected() {
         let codec = RelayCodec::new(&[3; 32]);
-        let mut packet = codec
-            .seal(&RelayMessage::Confirm { challenge: [9; 16] }, false)
-            .unwrap();
-        assert_eq!(RelayCodec::new(&[4; 32]).open(&packet, false), None);
+        let mut packet = codec.seal(&Request::Confirm([9; 16]), false).unwrap();
+        assert_eq!(
+            RelayCodec::new(&[4; 32]).open::<Request>(&packet, false),
+            None
+        );
         let last = packet.len() - 1;
         packet[last] ^= 1;
-        assert_eq!(codec.open(&packet, false), None);
+        assert_eq!(codec.open::<Request>(&packet, false), None);
     }
 
     #[test]
@@ -494,17 +430,17 @@ mod tests {
             net::SocketAddr,
             time::{Duration, Instant},
         };
-        let mut a = Admission::new();
+        let mut a = Admission::default();
         let now = Instant::now();
         let source: SocketAddr = "192.0.2.1:30000".parse().unwrap();
         let rebound: SocketAddr = "192.0.2.1:30001".parse().unwrap();
         let token = a.challenge(source, [1; 16], now).unwrap();
-        assert!(!a.confirm(rebound, token, now));
-        assert!(!a.confirm(source, [0; 16], now));
-        assert!(a.confirm(source, token, now));
-        assert!(!a.confirm(source, token, now));
+        assert!(!a.fresh(rebound, token, now));
+        assert!(!a.fresh(source, [0; 16], now));
+        assert!(a.fresh(source, token, now));
+        assert!(!a.fresh(source, token, now));
         let token = a.challenge(source, [2; 16], now).unwrap();
-        assert!(!a.confirm(source, token, now + Duration::from_secs(11)));
+        assert!(!a.fresh(source, token, now + Duration::from_secs(11)));
     }
 
     #[test]
@@ -516,18 +452,11 @@ mod tests {
         let other: SocketAddr = "192.0.2.1:1235".parse().unwrap();
         let nonce = [17; 16];
         let hello = codec
-            .seal(
-                &RelayMessage::Hello {
-                    challenge: nonce,
-                    issued: unix_seconds(),
-                },
-                false,
-            )
+            .seal(&Request::Hello(nonce, unix_seconds()), false)
             .unwrap();
         let (challenge, bound) = server.handle(&hello, src, now).unwrap();
         assert!(!bound);
-        let Some(RelayMessage::Challenge { challenge, token }) = codec.open(&challenge, true)
-        else {
+        let Some(Reply::Challenge(challenge, token)) = codec.open(&challenge, true) else {
             panic!("expected challenge")
         };
         assert_eq!(challenge, nonce);
@@ -535,32 +464,21 @@ mod tests {
         assert!(!rebound);
         assert_eq!(
             codec.open(&retry_challenge, true),
-            Some(RelayMessage::Challenge {
-                challenge: nonce,
-                token
-            })
+            Some(Reply::Challenge(nonce, token))
         );
-        let confirm = codec
-            .seal(&RelayMessage::Confirm { challenge: token }, false)
-            .unwrap();
+        let confirm = codec.seal(&Request::Confirm(token), false).unwrap();
         assert!(server.handle(&confirm, other, now).is_none());
         let (ready, bound) = server.handle(&confirm, src, now).unwrap();
         assert!(bound);
         assert_eq!(
             codec.open(&ready, true),
-            Some(RelayMessage::Ready {
-                challenge: token,
-                destination: Destination(0, "127.0.0.1:443".parse().unwrap(), None)
-            })
+            Some(Reply::Ready(token, Destination(0, None)))
         );
         let (retry, rebound) = server.handle(&confirm, src, now).unwrap();
         assert!(!rebound, "retries must not extend a binding");
         assert_eq!(
             codec.open(&retry, true),
-            Some(RelayMessage::Ready {
-                challenge: token,
-                destination: Destination(0, "127.0.0.1:443".parse().unwrap(), None)
-            })
+            Some(Reply::Ready(token, Destination(0, None)))
         );
         assert!(server
             .handle(&confirm, src, now + Duration::from_secs(11))
@@ -620,21 +538,13 @@ mod tests {
         let codec = RelayCodec::new(&[3; 32]);
         let mut server = RelayServer::new(&[3; 32]);
         let hello = codec
-            .seal(
-                &RelayMessage::Hello {
-                    challenge: [7; 16],
-                    issued: unix_seconds(),
-                },
-                false,
-            )
+            .seal(&Request::Hello([7; 16], unix_seconds()), false)
             .unwrap();
         let packet = server.handle_with(&hello, src, now, |_| true).unwrap().0;
-        let Some(RelayMessage::Challenge { token, .. }) = codec.open(&packet, true) else {
+        let Some(Reply::Challenge(_, token)) = codec.open(&packet, true) else {
             panic!()
         };
-        let confirm = codec
-            .seal(&RelayMessage::Confirm { challenge: token }, false)
-            .unwrap();
+        let confirm = codec.seal(&Request::Confirm(token), false).unwrap();
         assert!(server.handle_with(&confirm, src, now, |_| false).is_none());
         let (_, fresh) = server.handle_with(&confirm, src, now, |_| true).unwrap();
         assert!(fresh);
@@ -645,18 +555,29 @@ mod tests {
             .unwrap();
         assert!(!fresh);
     }
-}
 
-#[cfg(test)]
-mod replay_tests {
-    use super::*;
+    #[test]
+    fn new_challenge_supersedes_cached_ready_without_reinstalling() {
+        let mut admission = Admission::default();
+        let now = Instant::now();
+        let peer: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let first = admission.challenge(peer, [1; 16], now).unwrap();
+        assert!(admission.fresh(peer, first, now));
+        let next = admission.challenge(peer, [2; 16], now).unwrap();
+        assert!(admission
+            .confirm(peer.into(), first, now, |_| panic!("stale confirm"))
+            .is_none());
+        assert!(admission.fresh(peer, next, now));
+        assert!(!admission.fresh(peer, next, now));
+    }
+
     #[test]
     fn captured_hello_cannot_fill_tuples_or_displace_fresh_pending() {
         let now = Instant::now();
         let victim: SocketAddr = "192.0.2.1:40000".parse().unwrap();
-        let mut admission = Admission::new();
+        let mut admission = Admission::default();
         let old = admission.challenge(victim, [1; 16], now).unwrap();
-        assert!(admission.confirm(victim, old, now));
+        assert!(admission.fresh(victim, old, now));
         for port in 1..1100 {
             assert!(admission
                 .challenge(SocketAddr::new(victim.ip(), port), [1; 16], now)
@@ -664,7 +585,7 @@ mod replay_tests {
         }
         let fresh = admission.challenge(victim, [2; 16], now).unwrap();
         assert!(admission.challenge(victim, [1; 16], now).is_none());
-        assert!(admission.confirm(victim, fresh, now));
+        assert!(admission.fresh(victim, fresh, now));
     }
     #[test]
     fn stale_encrypted_hello_and_forged_confirm_are_rejected() {
@@ -672,18 +593,10 @@ mod replay_tests {
         let mut server = RelayServer::new(&[3; 32]);
         let src = "192.0.2.1:40000".parse().unwrap();
         let stale = codec
-            .seal(
-                &RelayMessage::Hello {
-                    challenge: [7; 16],
-                    issued: unix_seconds() - 11,
-                },
-                false,
-            )
+            .seal(&Request::Hello([7; 16], unix_seconds() - 11), false)
             .unwrap();
         assert!(server.handle(&stale, src, Instant::now()).is_none());
-        let forged = codec
-            .seal(&RelayMessage::Confirm { challenge: [8; 16] }, false)
-            .unwrap();
+        let forged = codec.seal(&Request::Confirm([8; 16]), false).unwrap();
         assert!(server.handle(&forged, src, Instant::now()).is_none());
     }
     #[test]

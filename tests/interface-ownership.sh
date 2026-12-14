@@ -15,14 +15,12 @@ cleanup() {
         mapfile -t owned < <(ip netns pids "$ns"); if ((${#owned[@]})); then kill -KILL "${owned[@]}" 2>/dev/null || true; fi
         ip netns del "$ns"
     done
-    umount "$work/bpf"
     echo "exit=$rc results=$work"
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir "$work/bpf"; mount -t bpf bpf "$work/bpf"
 for ns in "$a" "$b" "$relay" "$landing"; do ip netns add "$ns"; namespaces+=("$ns"); ip -n "$ns" link set lo up; done
 ip -n "$a" link add ca type veth peer name ra netns "$relay"
 ip -n "$b" link add cb type veth peer name rb netns "$relay"

@@ -6,6 +6,8 @@ mod net;
 mod protocol;
 #[path = "../src/relay_protocol.rs"]
 mod relay_protocol;
+#[path = "../src/wire.rs"]
+mod wire;
 use anyhow::{ensure, Result};
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -63,22 +65,22 @@ fn main() -> Result<()> {
             );
         }
     } else if args[1] == "landing" {
-        use protocol::{Codec, Control, GroupRoute, Kind, RouteLane, CONTROL_BUDGET};
+        use protocol::{Codec, Control, Kind, CONTROL_BUDGET};
         let codec = Codec::new(&key);
         let session = rand::random();
         for (index, destination) in targets.into_iter().enumerate() {
-            let mut m = Control::new(Kind::Hello, session, index as u64 + 1, 1);
+            let mut m = Control::new(Kind::Probe, session, index as u64 + 1, 1);
             for (kind, expected, size) in [
-                (Kind::Hello, Kind::Challenge, CONTROL_BUDGET),
-                (Kind::Confirm, Kind::Ready, CONTROL_BUDGET),
+                (Kind::Probe, Kind::Challenge, CONTROL_BUDGET),
+                (Kind::Probe, Kind::Pong, CONTROL_BUDGET),
                 (Kind::Probe, Kind::Pong, 1400),
                 (Kind::Select, Kind::Selected, CONTROL_BUDGET),
             ] {
                 m.kind = kind;
-                m.budget = 1400;
+                m.budget = size;
                 m.generation = index as u64 + 1;
                 if m.kind == Kind::Select {
-                    m.schedule = vec![GroupRoute(0, RouteLane(m.lane, m.verified), None)];
+                    m.schedule = vec![(index as u8, m.lane)];
                 }
                 socket.send_to(&codec.seal(&m, false, size)?, destination)?;
                 let packet = receive(&socket, destination)?;

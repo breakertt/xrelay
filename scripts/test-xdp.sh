@@ -3,8 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --locked --release --bins --examples
 (cd tests/quic && CGO_ENABLED=0 go build -o quic-probe .)
-clang -O2 -g -target bpf -I"/usr/include/$(gcc -dumpmachine)" \
-    -c bpf/relay.c -o target/release/relay.o
 
 run() {
     local work
@@ -13,7 +11,6 @@ run() {
     ln -s "$PWD/tests" "$work/tests"
     install -m755 target/release/xrelay target/release/examples/*_probe \
         target/release/examples/relay_fixture tests/quic/quic-probe "$work/"
-    install -m644 target/release/relay.o "$work/"
     sudo timeout -k 10 360 unshare --mount --net --propagation private bash -ec '
         mount -t tmpfs tmpfs /run
         mkdir -p /run/netns

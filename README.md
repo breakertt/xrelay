@@ -17,7 +17,7 @@ authenticated and ready. Both ends can use A and B for the same transfer.
 
 | Event | What xrelay does |
 | --- | --- |
-| All paths work | The client sends packets 1 and 3 over A, 2 and 4 over B. The return path has its own rotation. |
+| All paths work | Each endpoint picks the path with the earliest estimated arrival. A can be faster for requests and B for replies. |
 | A still answers probes, but packet 3 has no receipt | The client can resend packet 3 through another relay without changing the active paths. If both copies arrive, the receiver delivers one. |
 | A stops responding | B keeps carrying traffic. Once C qualifies and both ends agree on the new paths, B and C share the transfer. |
 
@@ -32,7 +32,8 @@ changes. The packet numbers in the example illustrate send order only.
 - **One group per relay host.** xrelay probes IPv4, IPv6, and different UDP source ports separately. It picks a primary path within each group.
 - **Actual delivery in both directions.** The endpoints compare keyed fingerprints of encrypted datagrams. They can detect loss or delay even while probes succeed. They never need to read QUIC ACKs.
 - **Path quality and packet size.** xrelay compares RTT, jitter, loss, and late arrivals. Only paths that fit the whole datagram can carry it. Small score changes do not trigger a switch.
-- **Limited repair traffic.** An overdue receipt can trigger a copy through another group. Each tracked packet can use at most three groups in 1.4 seconds. A QUIC v1 Initial can use a second group immediately.
+- **Packet order.** Separate encrypted tables describe the send order. The receiver waits briefly for gaps to close before it delivers later packets.
+- **Limited repair traffic.** An overdue receipt can trigger a copy through another group. A QUIC v1 Initial or the first packet after a pause can use a second group immediately. When the fastest path changes, xrelay can copy packets still in transit.
 
 Each relay authenticates the client before it installs two forwarding entries
 in XDP. XDP rewrites addresses and ports in both directions. Separate encrypted
@@ -77,7 +78,7 @@ multi-buffer support, IP forwarding, and a quota command.
 
 Download `xrelay-release` from a successful [CI run](https://github.com/breakertt/xrelay/actions/workflows/ci.yml).
 Extract the archive. On Debian or Ubuntu, install the matching amd64 or arm64 `.deb`:
-The package includes the executable, matching XDP object, and systemd template.
+The executable includes the XDP program. The package also includes a systemd template.
 Installation starts no services.
 
 ```sh

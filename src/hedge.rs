@@ -1,7 +1,8 @@
 //! A repair never changes the primary route or waits for a new Select.
 use crate::{
     net::Counters,
-    protocol::{Codec, Receipt, RepairPath, ACK_TAGS},
+    policy::ScheduleState,
+    protocol::{Codec, Index, Receipt, RepairPath, SessionId, ACK_TAGS},
 };
 use std::time::{Duration, Instant};
 
@@ -72,12 +73,8 @@ impl Receipts {
         send: impl FnOnce(&[u8]) -> std::io::Result<usize>,
     ) -> anyhow::Result<()> {
         if let Some(ack) = self.flush(token, now) {
-            match send(&codec.receipt(&ack, server)?) {
-                Ok(n) => {
-                    stats.control_out += 1;
-                    stats.receipt_bytes += n as u64;
-                }
-                Err(_) => stats.errors += 1,
+            if let Ok(n) = stats.control(send(&codec.receipt(&ack, server)?)) {
+                stats.receipt_bytes += n as u64;
             }
         }
         Ok(())
@@ -107,6 +104,7 @@ impl Receipts {
 
 struct Pending {
     data: Vec<u8>,
+    immediate: bool,
     due: Instant,
     expires: Instant,
     groups: u8,
@@ -119,8 +117,23 @@ struct Pending {
 /// transfers. At most 16 originals/s, 16 outstanding, two copies each.
 #[derive(Default)]
 pub struct Hedge {
+    sid: SessionId,
+    pub order: crate::order::Order,
+    staged: Vec<Send>,
+    generation: u64,
+    sequence: u64,
+    last: Option<Instant>,
+    credit: usize,
+    monitor: bool,
     pending: Vec<Pending>,
     budget: Budget,
+}
+
+struct Send {
+    lane: u64,
+    copy: Option<u64>,
+    data: Box<[u8]>,
+    initial: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -130,13 +143,146 @@ pub struct Path {
     pub ceiling: usize,
 }
 
+/// The client owns connected sockets; the server replies on a shared listener.
+/// A successful transmission yields a tag only on a repair-capable path.
+pub trait Paths {
+    fn ceiling(&self, id: u64) -> Option<usize>;
+    fn backups(&self) -> Vec<Path>;
+    fn transmit(
+        &mut self,
+        id: u64,
+        data: &[u8],
+        now: Instant,
+        monitor: bool,
+    ) -> std::io::Result<Option<(Path, u64)>>;
+}
+
 impl Hedge {
-    pub fn track(&mut self, path: Path, hash: u64, bytes: &[u8], now: Instant, initial: bool) {
+    pub fn new(monitor: bool, sid: SessionId) -> Self {
+        Self {
+            sid,
+            monitor,
+            ..Self::default()
+        }
+    }
+
+    /// False means no scheduled path fits. Only the client can queue for startup.
+    pub fn forward(
+        &mut self,
+        lanes: &mut impl Paths,
+        schedule: &mut ScheduleState,
+        data: &[u8],
+        now: Instant,
+        initial: bool,
+    ) -> bool {
+        let Some((first, overlap)) = schedule.targets(now, data.len(), |id| lanes.ceiling(id))
+        else {
+            return false;
+        };
+        self.staged.push(Send {
+            lane: first,
+            copy: overlap,
+            data: data.into(),
+            initial,
+        });
+        true
+    }
+
+    pub fn flush(
+        &mut self,
+        lanes: &mut impl Paths,
+        schedule: &mut ScheduleState,
+        codec: &Codec,
+        server: bool,
+        now: Instant,
+        stats: &mut Counters,
+    ) -> anyhow::Result<()> {
+        if self.generation != schedule.generation {
+            self.generation = schedule.generation;
+            self.sequence = 0;
+        }
+        if self.monitor {
+            schedule.handoff(lanes, codec, self.sid, server, now, stats)?;
+            if let Some(head) = self
+                .staged
+                .first()
+                .filter(|_| schedule.routes.len() > 1 || !lanes.backups().is_empty())
+            {
+                let mut index = Index::new(self.sid, schedule.generation, self.sequence + 1);
+                for p in &self.staged {
+                    let path = schedule
+                        .position(p.lane)
+                        .or_else(|| {
+                            schedule
+                                .routes
+                                .iter()
+                                .position(|r| schedule.overlap(r.0, now) == Some(p.lane))
+                        })
+                        .unwrap();
+                    index.push(path, &p.data);
+                }
+                self.sequence += self.staged.len() as u64;
+                let packet = codec.index(&index, server)?;
+                let other = self.staged.iter().find(|p| p.lane != head.lane);
+                for lane in std::iter::once(head.lane).chain(other.map(|p| p.lane)) {
+                    let _ = stats.control(
+                        lanes
+                            .transmit(lane, &packet, now, false)
+                            .map(|_| packet.len()),
+                    );
+                    schedule.charge(lane, now, packet.len());
+                }
+            }
+        }
+        let mut batch = std::mem::take(&mut self.staged);
+        let base = self.sequence.saturating_sub(batch.len() as u64);
+        for (i, p) in batch.drain(..).enumerate() {
+            let data = &p.data[..];
+            let overlap = p.copy;
+            let first = p.lane;
+            let idle = self
+                .last
+                .replace(now)
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(4));
+            self.credit = (self.credit + data.len()).min(32 * 1024);
+            for id in std::iter::once(first).chain(overlap) {
+                let result = lanes.transmit(id, data, now, self.monitor);
+                stats.sent(result.is_ok(), data.len());
+                if let (None, Ok(Some((path, hash)))) = (overlap, result) {
+                    let early = idle && self.credit >= 20 * data.len() && path.plan.wait_ms >= 100;
+                    if early {
+                        self.credit -= 20 * data.len();
+                    }
+                    self.track(path, hash, data, now, p.initial || early);
+                }
+            }
+            if self.monitor && schedule.routes.len() > 1 && overlap.is_none() {
+                schedule.remember(base + 1 + i as u64, first, p.data);
+            }
+        }
+        self.staged = batch;
+        if self.monitor {
+            schedule.probe(lanes, codec, self.sid, server, now, stats)?;
+        }
+        Ok(())
+    }
+
+    pub fn repair(&mut self, lanes: &mut impl Paths, now: Instant, stats: &mut Counters) {
+        if self.due(now) {
+            self.retry(now, &lanes.backups(), stats, |id, data| {
+                let (_, tag) = lanes.transmit(id, data, now, true).ok()??;
+                Some(tag)
+            });
+        }
+    }
+
+    fn track(&mut self, path: Path, hash: u64, bytes: &[u8], now: Instant, initial: bool) {
         if self.pending.len() >= 16 || !self.budget.take(now, 16) {
             return;
         }
         self.pending.push(Pending {
             data: bytes.to_vec(),
+            immediate: initial,
             due: if initial { now } else { now + path.plan.wait() },
             expires: now + Duration::from_millis(1400),
             groups: 1 << path.plan.group,
@@ -153,13 +299,13 @@ impl Hedge {
         stats.confirmed += (before - self.pending.len()) as u64;
     }
 
-    pub fn due(&self, now: Instant) -> bool {
+    fn due(&self, now: Instant) -> bool {
         self.pending
             .iter()
             .any(|p| now >= p.due || now >= p.expires)
     }
 
-    pub fn repair(
+    fn retry(
         &mut self,
         now: Instant,
         paths: &[Path],
@@ -181,15 +327,15 @@ impl Hedge {
                 return false;
             };
             p.groups |= 1 << path.plan.group;
-            if let Some(hash) = send(path.id, &p.data) {
+            let hash = send(path.id, &p.data);
+            stats.sent(hash.is_some(), p.data.len());
+            if let Some(hash) = hash {
+                stats.early_copies += u64::from(p.immediate);
                 stats.repairs += 1;
                 stats.repair_bytes += p.data.len() as u64;
-                stats.data_out += 1;
-                stats.bytes_out += p.data.len() as u64;
                 p.backup = Some((path.id, hash));
-            } else {
-                stats.errors += 1;
             }
+            p.immediate = false;
             p.due = now + path.plan.wait();
             p.groups.count_ones() < 3
         });
@@ -277,7 +423,7 @@ mod tests {
         let ack = rx.flush([1; 16], now + BATCH).unwrap();
         let codec = Codec::new(&[2; 32]);
         let wire = codec.receipt(&ack, true).unwrap();
-        assert_eq!(wire.len(), 84);
+        assert!(wire.len() <= 87);
         assert_eq!(codec.decode(&wire, false), Decoded::Unauthenticated);
         let Decoded::Receipt(r) = codec.decode(&wire, true) else {
             panic!()
@@ -290,7 +436,7 @@ mod tests {
         h.confirm(1, &r, &mut stats);
         assert_eq!(stats.confirmed, 2);
         assert!(!h.due(now + Duration::from_millis(199)));
-        h.repair(
+        h.retry(
             now + Duration::from_millis(200),
             &[path(2, 1)],
             &mut stats,
@@ -323,7 +469,7 @@ mod tests {
         let paths = [path(2, 0), small, path(4, 2), path(5, 3), path(6, 4)];
         h.track(path(1, 0), 0, &[0; 1280], now, true);
         for ms in [0, 100, 200, 400] {
-            h.repair(
+            h.retry(
                 now + Duration::from_millis(ms),
                 &paths,
                 &mut stats,
@@ -338,7 +484,7 @@ mod tests {
             h.track(path(1, 0), i.into(), &[i], now, false);
         }
         assert_eq!(h.pending.len(), 15);
-        h.repair(now + SECOND * 2, &paths, &mut stats, |_, _| panic!());
+        h.retry(now + SECOND * 2, &paths, &mut stats, |_, _| panic!());
         assert!(h.pending.is_empty());
     }
 }

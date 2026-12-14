@@ -1,11 +1,6 @@
+use crate::wire::Wire;
 use anyhow::{ensure, Result};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    XChaCha20Poly1305, XNonce,
-};
-use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 
 pub const CONTROL_BUDGET: usize = 1232;
 pub const MAX_PAYLOAD: usize = 1452;
@@ -14,13 +9,8 @@ pub const CONTROL_SIZES: std::ops::RangeInclusive<usize> = 512..=MAX_PAYLOAD;
 pub const MAX_GROUPS: usize = u8::BITS as usize;
 pub const MAX_BINDINGS_PER_SESSION: usize = 32;
 
-/// Compact tuples keep eight groups within the proven control budget.
-/// The first item is a stable configuration index, never a resolved address.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupRoute(pub u8, pub RouteLane, pub Option<RouteLane>);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteLane(pub u64, pub u16);
-pub type Schedule = Vec<GroupRoute>;
+/// Stable configuration group and primary lane, in rotation order.
+pub type Schedule = Vec<(u8, u64)>;
 
 pub type SessionId = [u8; 16];
 
@@ -33,11 +23,32 @@ pub struct RepairPath {
 }
 
 pub const ACK_TAGS: usize = 16;
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
     pub token: [u8; 16],
     pub seq: u64,
     pub tags: Vec<u64>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Timing {
+    pub session: SessionId,
+    pub generation: u64,
+    pub lane: u64,
+    pub seq: u64,
+    pub sent_us: i64,
+    // Relative transit time and delivery rate, indexed by schedule position.
+    pub feedback: Vec<(u64, i16, u8)>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Index {
+    pub session: SessionId,
+    pub generation: u64,
+    pub base: u64,
+    pub tags: Vec<[u8; 4]>,
+    // Three bit planes encode up to eight paths for each of 64 datagrams.
+    pub routes: [u64; 3],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -45,6 +56,7 @@ pub struct Report {
     // (keyed fingerprint, milliseconds before this control packet)
     pub tags: Vec<(u64, u16)>,
     pub up: Batch,
+    pub repair: Option<RepairPath>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -54,21 +66,17 @@ pub struct Batch {
     pub late_ms: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
-    Hello,
-    Challenge,
-    Confirm,
-    Ready,
+    #[default]
     Probe,
+    Challenge,
     Pong,
     Select,
     Selected,
-    Retire,
-    Retired,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Control {
     pub kind: Kind,
     pub session: SessionId,
@@ -77,19 +85,14 @@ pub struct Control {
     pub token: [u8; 16],
     pub generation: u64,
     pub schedule: Schedule,
-    pub observed: Option<SocketAddr>,
+    // Diagnostic only. Keep the IPv6 scope ID in the printable address.
+    pub observed: Option<String>,
     pub budget: usize,
-    #[serde(default)]
     pub verified: u16,
-    #[serde(default)]
     pub pong: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Report>,
-    // Echo only: legacy clients compare this hint when matching Selected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rescue: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repair: Option<RepairPath>,
+    // Probe requests and Pong acknowledgements, scoped to this session.
+    pub retire: Vec<u64>,
 }
 
 impl Control {
@@ -99,16 +102,8 @@ impl Control {
             session,
             lane,
             seq,
-            token: [0; 16],
-            generation: 0,
-            schedule: Vec::new(),
-            observed: None,
-            budget: 0,
-            verified: 0,
-            pong: 0,
-            delivery: None,
-            rescue: None,
-            repair: None,
+            budget: CONTROL_BUDGET,
+            ..Self::default()
         }
     }
 }
@@ -119,21 +114,15 @@ pub enum Decoded {
     Invalid,
     Message(Control),
     Receipt(Receipt),
+    Timing(Timing),
+    Index(Index),
 }
 
-pub struct Codec(XChaCha20Poly1305);
-
-fn context(server: bool) -> &'static [u8] {
-    if server {
-        b"xrelay-v1-server"
-    } else {
-        b"xrelay-v1-client"
-    }
-}
+pub struct Codec(Wire);
 
 impl Codec {
     pub fn new(key: &[u8; 32]) -> Self {
-        Self(XChaCha20Poly1305::new(key.into()))
+        Self(Wire::new(key, b"xrelay-v2-client", b"xrelay-v2-server"))
     }
 
     /// The direction identifies the sender. The output has exactly `wire_size` bytes.
@@ -142,17 +131,7 @@ impl Codec {
             CONTROL_SIZES.contains(&wire_size),
             "control wire size must be {CONTROL_SIZES:?}"
         );
-        let json = serde_json::to_vec(msg)?;
-        let plain_size = wire_size - 24 - 16;
-        ensure!(
-            json.len() + 2 <= plain_size,
-            "control JSON exceeds wire size"
-        );
-        let mut plain = vec![0; plain_size];
-        OsRng.fill_bytes(&mut plain);
-        plain[..2].copy_from_slice(&(json.len() as u16).to_be_bytes());
-        plain[2..2 + json.len()].copy_from_slice(&json);
-        self.encrypt(&plain, server)
+        self.0.seal(msg, server, Some(wire_size))
     }
 
     // Receipts use a compact, disjoint wire size. The random binding token
@@ -162,75 +141,48 @@ impl Codec {
             (1..=ACK_TAGS).contains(&ack.tags.len()),
             "invalid receipt size"
         );
-        let mut plain = b"ack1".to_vec();
-        plain.extend(ack.token);
-        plain.extend(ack.seq.to_be_bytes());
-        for tag in &ack.tags {
-            plain.extend(tag.to_be_bytes());
-        }
-        self.encrypt(&plain, server)
+        self.0.seal(&(0u8, ack), server, None)
     }
 
-    fn encrypt(&self, plain: &[u8], server: bool) -> Result<Vec<u8>> {
-        let mut nonce = [0; 24];
-        OsRng.fill_bytes(&mut nonce);
-        let encrypted = self
-            .0
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: plain,
-                    aad: context(server),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("control encryption failed"))?;
-        let mut packet = Vec::with_capacity(24 + encrypted.len());
-        packet.extend_from_slice(&nonce);
-        packet.extend_from_slice(&encrypted);
-        Ok(packet)
+    pub fn timing(&self, msg: &Timing, server: bool) -> Result<Vec<u8>> {
+        ensure!(msg.feedback.len() <= MAX_GROUPS, "invalid timing vector");
+        self.0.seal(&(1u8, msg), server, None)
+    }
+
+    pub fn index(&self, msg: &Index, server: bool) -> Result<Vec<u8>> {
+        ensure!((1..=64).contains(&msg.tags.len()), "invalid index length");
+        self.0.seal(&(2u8, msg), server, None)
     }
 
     /// Only unauthenticated packets can enter the business path.
     /// The session state must reject replay and invalid state transitions.
     pub fn decode(&self, packet: &[u8], server: bool) -> Decoded {
-        if packet.len() < 40 {
+        let Some(plain) = self.0.decrypt(packet, server) else {
             return Decoded::Unauthenticated;
+        };
+        if CONTROL_SIZES.contains(&packet.len()) {
+            return postcard::from_bytes(&plain).map_or(Decoded::Invalid, Decoded::Message);
         }
-        let Ok(plain) = self.0.decrypt(
-            XNonce::from_slice(&packet[..24]),
-            Payload {
-                msg: &packet[24..],
-                aad: context(server),
+        match plain.split_first() {
+            Some((0, bytes)) => match postcard::take_from_bytes::<Receipt>(bytes) {
+                Ok((ack, [])) if (1..=ACK_TAGS).contains(&ack.tags.len()) => Decoded::Receipt(ack),
+                _ => Decoded::Invalid,
             },
-        ) else {
-            return Decoded::Unauthenticated;
-        };
-        if plain.starts_with(b"ack1")
-            && (36..=28 + 8 * ACK_TAGS).contains(&plain.len())
-            && (plain.len() - 28).is_multiple_of(8)
-        {
-            return Decoded::Receipt(Receipt {
-                token: plain[4..20].try_into().unwrap(),
-                seq: u64::from_be_bytes(plain[20..28].try_into().unwrap()),
-                tags: plain[28..]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u64::from_be_bytes)
-                    .collect(),
-            });
-        }
-        if !CONTROL_SIZES.contains(&packet.len()) || plain.len() < 2 {
-            return Decoded::Invalid;
-        }
-        let length = u16::from_be_bytes([plain[0], plain[1]]) as usize;
-        let Some(json) = plain.get(2..2 + length) else {
-            return Decoded::Invalid;
-        };
-        match serde_json::from_slice(json) {
-            Ok(msg) => Decoded::Message(msg),
-            Err(_) => Decoded::Invalid,
+            Some((1, bytes)) => match postcard::take_from_bytes::<Timing>(bytes) {
+                Ok((t, [])) if t.seq > 0 && t.feedback.len() <= MAX_GROUPS => Decoded::Timing(t),
+                _ => Decoded::Invalid,
+            },
+            Some((2, bytes)) => match postcard::take_from_bytes::<Index>(bytes) {
+                Ok((m, []))
+                    if (1..=64).contains(&m.tags.len())
+                        && m.base > 0
+                        && m.base <= u64::MAX - 64 =>
+                {
+                    Decoded::Index(m)
+                }
+                _ => Decoded::Invalid,
+            },
+            _ => Decoded::Invalid,
         }
     }
 
@@ -268,7 +220,7 @@ mod tests {
                 XNonce::from_slice(&nonce),
                 Payload {
                     msg: &plain,
-                    aad: b"xrelay-v1-client",
+                    aad: b"xrelay-v2-client",
                 },
             )
             .unwrap();
@@ -289,15 +241,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        msg.schedule = (0..8)
-            .map(|g| {
-                GroupRoute(
-                    g,
-                    RouteLane(u64::MAX, 1452),
-                    Some(RouteLane(u64::MAX - 1, 1452)),
-                )
-            })
-            .collect();
+        msg.schedule = (0..8).map(|g| (g, u64::MAX - u64::from(g))).collect();
         let wire = codec.seal(&msg, true, CONTROL_BUDGET).unwrap();
         assert_eq!(wire.len(), 1232);
         assert_eq!(codec.open(&wire, true), Some(msg));
@@ -308,11 +252,7 @@ mod tests {
         let codec = Codec::new(&[1; 32]);
         let mut msg = message();
         msg.generation = 3;
-        msg.schedule = vec![GroupRoute(
-            0,
-            RouteLane(42, 1400),
-            Some(RouteLane(99, 1400)),
-        )];
+        msg.schedule = vec![(0, 42), (1, 99)];
         for size in [512, 575, 1280, 1400, 1452] {
             for server in [false, true] {
                 let packet = codec.seal(&msg, server, size).unwrap();
@@ -326,16 +266,11 @@ mod tests {
     fn every_control_kind_round_trips() {
         let codec = Codec::new(&[1; 32]);
         for kind in [
-            Kind::Hello,
             Kind::Challenge,
-            Kind::Confirm,
-            Kind::Ready,
             Kind::Probe,
             Kind::Pong,
             Kind::Select,
             Kind::Selected,
-            Kind::Retire,
-            Kind::Retired,
         ] {
             let msg = Control::new(kind, [0; 16], 0, 0);
             assert_eq!(
@@ -371,21 +306,13 @@ mod tests {
     }
 
     #[test]
-    fn wire_bounds_and_json_capacity_are_enforced() {
+    fn wire_bounds_and_capacity_are_enforced() {
         let codec = Codec::new(&[1; 32]);
         for size in [0, 40, 511, 1453, usize::MAX] {
             assert!(codec.seal(&message(), false, size).is_err());
         }
         let mut msg = message();
-        msg.schedule = (0..8)
-            .map(|g| {
-                GroupRoute(
-                    g,
-                    RouteLane(u64::MAX, 1452),
-                    Some(RouteLane(u64::MAX - 1, 1452)),
-                )
-            })
-            .collect();
+        msg.schedule = (0..64).map(|g| (g, u64::MAX)).collect();
         assert!(codec.seal(&msg, false, 512).is_err());
         assert_eq!(
             codec.open(&codec.seal(&msg, false, 1400).unwrap(), false),
@@ -394,26 +321,30 @@ mod tests {
     }
 
     #[test]
-    fn invalid_authenticated_lengths_and_json_fail() {
+    fn receipts_are_unpadded_and_bounded() {
         let codec = Codec::new(&[1; 32]);
-        for plain in [vec![0, 0], vec![255, 255], vec![0, 1, b'{']] {
-            assert!(codec.open(&authenticated_plaintext(plain), false).is_none());
+        for n in [0, ACK_TAGS, ACK_TAGS + 1] {
+            let ack = Receipt {
+                token: [255; 16],
+                seq: u64::MAX,
+                tags: vec![u64::MAX; n],
+            };
+            let wire = codec.0.seal(&(0u8, &ack), false, None).unwrap();
+            if n == ACK_TAGS {
+                assert_eq!(wire.len(), 228);
+                assert_eq!(codec.decode(&wire, false), Decoded::Receipt(ack));
+            } else {
+                assert!(codec.receipt(&ack, false).is_err());
+                assert_eq!(codec.decode(&wire, false), Decoded::Invalid);
+            }
         }
-        let mut json = serde_json::to_vec(&message()).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        let mut unknown = value;
-        unknown["kind"] = "Unknown".into();
-        json = serde_json::to_vec(&unknown).unwrap();
-        let mut plain = (json.len() as u16).to_be_bytes().to_vec();
-        plain.extend(json);
-        assert!(codec.open(&authenticated_plaintext(plain), false).is_none());
     }
 
     #[test]
     fn authenticated_invalid_messages_never_become_business_data() {
         let codec = Codec::new(&[1; 32]);
         assert_eq!(
-            codec.decode(&authenticated_plaintext(vec![0, 0]), false),
+            codec.decode(&authenticated_plaintext(vec![255, 255]), false),
             Decoded::Invalid
         );
         assert_eq!(

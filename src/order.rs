@@ -1,0 +1,349 @@
+//! Authenticated side tables describe order. A fingerprint only assigns a
+//! position: neither a collision nor a lost table may discard a datagram.
+use crate::{
+    delivery::tag,
+    net::Counters,
+    policy::ScheduleState,
+    protocol::{Index, SessionId, MAX_GROUPS},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 512;
+const SHORT: Duration = Duration::from_millis(8);
+const LONG: Duration = Duration::from_millis(88);
+type Tag = [u8; 4];
+
+fn key(sid: &SessionId, data: &[u8]) -> Tag {
+    (tag(sid, data) as u32).to_le_bytes()
+}
+
+impl Index {
+    pub fn new(session: SessionId, generation: u64, base: u64) -> Self {
+        Self {
+            session,
+            generation,
+            base,
+            tags: vec![],
+            routes: [0; 3],
+        }
+    }
+
+    pub fn push(&mut self, path: usize, data: &[u8]) {
+        for (bit, plane) in self.routes.iter_mut().enumerate() {
+            *plane |= ((path as u64 >> bit) & 1) << self.tags.len();
+        }
+        self.tags.push(key(&self.session, data));
+    }
+
+    fn path(&self, i: usize) -> usize {
+        self.routes.iter().enumerate().fold(0, |n, (bit, plane)| {
+            n | (((plane >> i) & 1) as usize) << bit
+        })
+    }
+}
+
+struct Packet {
+    at: Instant,
+    path: Option<usize>,
+    data: Box<[u8]>,
+}
+
+#[derive(Default)]
+pub struct Order {
+    generation: u64,
+    next: u64,
+    tags: VecDeque<(Tag, u64)>,
+    expected: Vec<(u64, usize)>,
+    progress: [u64; MAX_GROUPS],
+    pending: VecDeque<(Tag, Packet)>,
+    ready: BTreeMap<u64, Packet>,
+}
+
+impl Order {
+    pub fn active(&self, schedule: &ScheduleState) -> bool {
+        schedule.routes.len() > 1
+            || (self.generation != 0 && self.generation == schedule.generation)
+    }
+
+    fn start(&mut self, generation: u64) -> bool {
+        if self.generation == generation {
+            return true;
+        }
+        if generation < self.generation || !self.ready.is_empty() || !self.pending.is_empty() {
+            return false;
+        }
+        self.generation = generation;
+        self.next = 1;
+        self.tags.clear();
+        self.progress.fill(0);
+        self.expected = vec![(0, 0); 2 * LIMIT];
+        true
+    }
+
+    fn matched(&mut self, seq: u64, p: Packet) {
+        let (known, path) = self.expected[seq as usize % self.expected.len()];
+        if seq == known && p.path == Some(path) {
+            self.progress[path] = self.progress[path].max(seq);
+        }
+        self.ready.insert(seq, p);
+    }
+
+    pub fn index(&mut self, m: Index, sid: SessionId, schedule: &ScheduleState) {
+        if m.session != sid
+            || m.generation != schedule.generation
+            || schedule.routes.is_empty()
+            || (0..m.tags.len()).any(|i| m.path(i) >= schedule.routes.len())
+            || !self.start(m.generation)
+        {
+            return;
+        }
+        for (i, &hash) in m.tags.iter().enumerate() {
+            let seq = m.base + i as u64;
+            // Use the same window for replay filtering and path evidence.
+            let slot = &mut self.expected[seq as usize % (2 * LIMIT)];
+            if slot.0 >= seq {
+                continue;
+            }
+            *slot = (seq, m.path(i));
+            if let Some(j) = self.pending.iter().position(|&(h, _)| h == hash) {
+                let (_, p) = self.pending.remove(j).unwrap();
+                self.matched(seq, p);
+            } else {
+                if self.tags.len() == LIMIT {
+                    self.tags.pop_front();
+                }
+                self.tags.push_back((hash, seq));
+            }
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        schedule: &ScheduleState,
+        sid: SessionId,
+        lane: u64,
+        data: Box<[u8]>,
+        now: Instant,
+    ) {
+        let hash = key(&sid, &data);
+        let p = Packet {
+            at: now,
+            path: schedule.position(lane),
+            data,
+        };
+        if self.start(schedule.generation) {
+            if let Some(i) = self.tags.iter().position(|&(h, _)| h == hash) {
+                let (_, seq) = self.tags.remove(i).unwrap();
+                self.matched(seq, p);
+                return;
+            }
+        }
+        self.pending.push_back((hash, p));
+    }
+
+    pub fn drain(
+        &mut self,
+        schedule: &ScheduleState,
+        now: Instant,
+        stats: &mut Counters,
+        mut send: impl FnMut(&[u8]) -> std::io::Result<usize>,
+    ) {
+        let flush = self.generation != schedule.generation;
+        let mut deliver = |packet: Packet| match send(&packet.data) {
+            Ok(n) => {
+                stats.data_in += 1;
+                stats.bytes_in += n as u64;
+            }
+            Err(_) => stats.errors += 1,
+        };
+        let table_wait = if self.pending.len() + self.ready.len() > 2 {
+            LONG
+        } else {
+            SHORT
+        };
+        while self.pending.front().is_some_and(|(_, p)| {
+            flush || self.pending.len() > LIMIT || now.duration_since(p.at) >= table_wait
+        }) {
+            stats.order_timeouts += 1;
+            deliver(self.pending.pop_front().unwrap().1);
+        }
+        let expired = |p: &Packet, d| now.duration_since(p.at) >= d;
+        let until = |d| {
+            self.ready
+                .iter()
+                .rev()
+                .find(|(_, p)| expired(p, d))
+                .map_or(0, |(&k, _)| k)
+        };
+        let long = until(LONG);
+        let short = until(SHORT);
+        while let Some((&seq, _)) = self.ready.first_key_value() {
+            if seq > self.next && !flush {
+                // A later original on the missing path is evidence of loss,
+                // but allow time for reordering within that path too.
+                if self.ready.len() <= LIMIT && seq > long && (seq > short || !self.can_skip(seq)) {
+                    break;
+                }
+                stats.order_timeouts += 1;
+            }
+            self.next = self.next.max(seq + 1);
+            deliver(self.ready.pop_first().unwrap().1);
+        }
+    }
+
+    fn can_skip(&self, seq: u64) -> bool {
+        if seq - self.next > LIMIT as u64 {
+            return false;
+        }
+        // A lost table on a sparse exchange must not stall the next round
+        // for a full bulk window. Never use packet size as a priority signal.
+        let sparse = self.ready.len() <= 2 && self.pending.is_empty() && seq - self.next <= 2;
+        (self.next..seq).all(|n| {
+            let (known, path) = self.expected[n as usize % (2 * LIMIT)];
+            if known == n {
+                self.progress[path] > n
+            } else {
+                sparse
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Codec, Decoded};
+    const SID: SessionId = [8; 16];
+
+    fn schedule() -> ScheduleState {
+        let mut s = ScheduleState::default();
+        assert!(s.apply(1, &vec![(5, 12), (3, 10)], Instant::now()));
+        s
+    }
+
+    fn drain(o: &mut Order, s: &ScheduleState, now: Instant) -> Vec<u8> {
+        let mut out = vec![];
+        o.drain(s, now, &mut Counters::default(), |data| {
+            out.extend(data);
+            Ok(data.len())
+        });
+        out
+    }
+
+    #[test]
+    fn all_paths_fit_one_authenticated_table() {
+        let codec = Codec::new(&[3; 32]);
+        let mut index = Index::new(SID, u64::MAX, u64::MAX - 64);
+        for i in 0..64 {
+            index.push(i % 8, &[i as u8]);
+        }
+        let wire = codec.index(&index, true).unwrap();
+        assert!(wire.len() < 512);
+        assert_eq!(codec.decode(&wire, false), Decoded::Unauthenticated);
+        let Decoded::Index(m) = codec.decode(&wire, true) else {
+            panic!()
+        };
+        for i in 0..64 {
+            assert_eq!(m.path(i), i % 8);
+        }
+    }
+
+    #[test]
+    fn late_table_with_512_packet_lead_and_replay() {
+        let s = schedule();
+        let mut o = Order::default();
+        let now = Instant::now();
+        o.receive(&s, SID, 10, Box::new([2]), now);
+        for base in [513, 1, 1] {
+            let mut m = Index::new(SID, 1, base);
+            m.push(0, &[if base == 1 { 1 } else { 3 }]);
+            m.push(1, &[if base == 1 { 2 } else { 4 }]);
+            o.index(m, SID, &s);
+        }
+        o.receive(&s, SID, 12, Box::new([1]), now);
+        assert_eq!(drain(&mut o, &s, now), [1, 2]);
+        assert_eq!(o.tags.len(), 2);
+    }
+
+    #[test]
+    fn repair_on_another_lane_does_not_prove_a_gap() {
+        let s = schedule();
+        let mut o = Order::default();
+        let now = Instant::now();
+        let mut m = Index::new(SID, 1, 1);
+        for n in 1..=3 {
+            m.push(0, &[n]);
+        }
+        o.index(m, SID, &s);
+        o.receive(&s, SID, 10, Box::new([2]), now);
+        assert!(drain(&mut o, &s, now + SHORT).is_empty());
+        o.receive(&s, SID, 12, Box::new([3]), now + SHORT);
+        assert_eq!(drain(&mut o, &s, now + SHORT), [2, 3]);
+    }
+
+    #[test]
+    fn single_primary_orders_a_faster_standby_copy() {
+        let mut s = ScheduleState::default();
+        let now = Instant::now();
+        assert!(s.apply(1, &vec![(5, 12)], now));
+        let mut o = Order::default();
+        assert!(!o.active(&s));
+        let mut m = Index::new(SID, 1, 1);
+        m.push(0, &[1]);
+        m.push(0, &[2]);
+        o.index(m, SID, &s);
+        assert!(o.active(&s));
+        o.receive(&s, SID, 10, Box::new([2]), now);
+        assert!(drain(&mut o, &s, now + SHORT).is_empty());
+        o.receive(&s, SID, 12, Box::new([1]), now + SHORT * 2);
+        assert_eq!(drain(&mut o, &s, now + SHORT * 2), [1, 2]);
+    }
+
+    #[test]
+    fn absent_table_only_shortens_a_sparse_gap() {
+        for count in [1, 3] {
+            let s = schedule();
+            let mut o = Order::default();
+            let now = Instant::now();
+            let mut m = Index::new(SID, 1, 2);
+            for n in 1..=count {
+                m.push(0, &[n]);
+            }
+            o.index(m, SID, &s);
+            for n in 1..=count {
+                o.receive(&s, SID, 12, Box::new([n]), now);
+            }
+            let early = drain(&mut o, &s, now + SHORT);
+            if count == 1 {
+                assert_eq!(early, [1]);
+            } else {
+                assert!(early.is_empty());
+                assert_eq!(drain(&mut o, &s, now + LONG), [1, 2, 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn jitter_table_loss_and_generation_change_preserve_bytes() {
+        let mut s = schedule();
+        let mut o = Order::default();
+        let now = Instant::now();
+        let mut m = Index::new(SID, 1, 1);
+        for n in 1..=4 {
+            m.push(0, &[n]);
+        }
+        o.index(m, SID, &s);
+        o.receive(&s, SID, 12, Box::new([2]), now);
+        assert!(drain(&mut o, &s, now + Duration::from_millis(6)).is_empty());
+        o.receive(&s, SID, 12, Box::new([1]), now + Duration::from_millis(7));
+        assert_eq!(drain(&mut o, &s, now + SHORT), [1, 2]);
+        o.receive(&s, SID, 10, Box::new([9]), now + SHORT);
+        assert_eq!(drain(&mut o, &s, now + SHORT * 2), [9]);
+        o.receive(&s, SID, 10, Box::new([4]), now + SHORT * 2);
+        assert!(s.apply(2, &vec![(3, 10)], now + SHORT * 2));
+        assert_eq!(drain(&mut o, &s, now + SHORT * 2), [4]);
+    }
+}
