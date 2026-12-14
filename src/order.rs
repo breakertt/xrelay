@@ -56,6 +56,14 @@ struct Packet {
     race: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Expected {
+    seq: u64,
+    path: u8,
+    race: bool,
+    delivered: bool,
+}
+
 type Recent = VecDeque<(Instant, Tag)>;
 
 fn remember(history: &mut Recent, now: Instant, hash: Tag) {
@@ -82,7 +90,7 @@ pub struct Order {
     delivered: Recent,
     next: u64,
     tags: VecDeque<(Tag, u64)>,
-    expected: Vec<(u64, usize, bool)>,
+    expected: Vec<Expected>,
     progress: [u64; MAX_GROUPS],
     pending: VecDeque<(Tag, Packet)>,
     ready: BTreeMap<u64, Packet>,
@@ -107,15 +115,22 @@ impl Order {
         self.quiet.clear();
         self.delivered.clear();
         self.progress.fill(0);
-        self.expected = vec![(0, 0, false); 2 * LIMIT];
+        self.expected = vec![Expected::default(); 2 * LIMIT];
         true
     }
 
+    fn expected(&self, seq: u64) -> Option<Expected> {
+        let slot = self.expected[seq as usize % (2 * LIMIT)];
+        (slot.seq == seq).then_some(slot)
+    }
+
     fn matched(&mut self, seq: u64, mut p: Packet) {
-        let (known, path, race) = self.expected[seq as usize % self.expected.len()];
-        p.race = seq == known && race;
-        if seq == known && p.path == Some(path) {
-            self.progress[path] = self.progress[path].max(seq);
+        if let Some(slot) = self.expected(seq) {
+            p.race = slot.race;
+            let path = usize::from(slot.path);
+            if p.path == Some(path) {
+                self.progress[path] = self.progress[path].max(seq);
+            }
         }
         self.ready.insert(seq, p);
     }
@@ -133,10 +148,15 @@ impl Order {
             let seq = m.base + i as u64;
             // Use the same window for replay filtering and path evidence.
             let slot = &mut self.expected[seq as usize % (2 * LIMIT)];
-            if slot.0 >= seq {
+            if slot.seq >= seq {
                 continue;
             }
-            *slot = (seq, m.path(i), m.flags & Index::LEADER != 0);
+            *slot = Expected {
+                seq,
+                path: m.path(i) as u8,
+                race: m.flags & Index::LEADER != 0,
+                delivered: false,
+            };
             if m.flags & Index::NO_RECEIPT != 0 {
                 remember(&mut self.quiet, Instant::now(), hash);
             }
@@ -145,12 +165,12 @@ impl Order {
                 self.matched(seq, p);
                 continue;
             }
-            // A late table can identify data we already forwarded. Close
-            // only that exact gap, never a preceding missing sequence.
-            if seq == self.next {
+            // Late tables can arrive in reverse order. Record each successful
+            // delivery without advancing past an earlier unresolved gap.
+            if seq >= self.next {
                 if let Some(j) = self.delivered.iter().position(|&(_, h)| h == hash) {
                     self.delivered.remove(j);
-                    self.next += 1;
+                    slot.delivered = true;
                     continue;
                 }
             }
@@ -241,6 +261,9 @@ impl Order {
         let long = until(LONG);
         let short = until(SHORT);
         while let Some((&seq, packet)) = self.ready.first_key_value() {
+            while self.next < seq && self.expected(self.next).is_some_and(|s| s.delivered) {
+                self.next += 1;
+            }
             if seq > self.next && !flush {
                 // A later original on the missing path is evidence of loss,
                 // but allow time for reordering within that path too.
@@ -248,10 +271,7 @@ impl Order {
                 let race = packet.race
                     && self.pending.is_empty()
                     && seq - self.next <= 4
-                    && (self.next..seq).all(|n| {
-                        let (known, _, sparse) = self.expected[n as usize % (2 * LIMIT)];
-                        known == n && sparse
-                    });
+                    && (self.next..seq).all(|n| self.expected(n).is_some_and(|s| s.race));
                 if !race {
                     if self.ready.len() <= LIMIT
                         && seq > long
@@ -275,9 +295,8 @@ impl Order {
         // for a full bulk window. Never use packet size as a priority signal.
         let sparse = self.ready.len() <= 2 && self.pending.is_empty() && seq - self.next <= 2;
         (self.next..seq).all(|n| {
-            let (known, path, _) = self.expected[n as usize % (2 * LIMIT)];
-            if known == n {
-                self.progress[path] > n
+            if let Some(slot) = self.expected(n) {
+                slot.delivered || self.progress[usize::from(slot.path)] > n
             } else {
                 sparse
             }
@@ -437,6 +456,50 @@ mod tests {
         o.receive(&s, SID, 10, Box::new([2]), later);
         assert_eq!(drain(&mut o, &s, later), [2, 3]);
         assert!(drain(&mut o, &s, later + LONG).is_empty());
+    }
+
+    #[test]
+    fn reversed_late_tables_do_not_block_the_next_burst() {
+        let s = schedule();
+        let now = Instant::now();
+        let mut o = Order::default();
+        for n in 1..=2 {
+            o.receive(&s, SID, 10, Box::new([n]), now);
+        }
+        assert_eq!(drain(&mut o, &s, now + SHORT), [1, 2]);
+        for n in [2, 3, 1] {
+            let mut m = Index::new(SID, 1, n);
+            m.push(0, &[n as u8]);
+            o.index(m, SID, &s);
+            if n == 3 {
+                o.receive(&s, SID, 10, Box::new([3]), now + LONG);
+                assert!(drain(&mut o, &s, now + LONG).is_empty());
+            }
+        }
+        assert_eq!(drain(&mut o, &s, now + LONG), [3]);
+    }
+
+    #[test]
+    fn late_batch_can_match_both_queued_and_forwarded_data() {
+        let s = schedule();
+        let now = Instant::now();
+        let mut o = Order::default();
+        o.receive(&s, SID, 12, Box::new([2]), now);
+        assert_eq!(drain(&mut o, &s, now + SHORT), [2]);
+
+        let later = now + LONG;
+        o.receive(&s, SID, 10, Box::new([1]), later);
+        let mut batch = Index::new(SID, 1, 1);
+        batch.push(0, &[1]);
+        batch.push(0, &[2]);
+        o.index(batch, SID, &s);
+        assert_eq!(drain(&mut o, &s, later), [1]);
+
+        let mut next = Index::new(SID, 1, 3);
+        next.push(0, &[3]);
+        o.index(next, SID, &s);
+        o.receive(&s, SID, 10, Box::new([3]), later);
+        assert_eq!(drain(&mut o, &s, later), [3]);
     }
 
     #[test]

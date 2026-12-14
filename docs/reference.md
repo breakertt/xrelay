@@ -197,7 +197,9 @@ The receiver uses the fingerprints only for order. It checks the full datagram f
 
 The receiver waits up to 8 ms for a missing table, or 88 ms with more than two queued packets.
 After this timeout, it keeps up to 32 fingerprints of forwarded datagrams for one second.
-If a late table identifies the next expected datagram as already forwarded, the receiver advances past that position.
+If a late table matches a forwarded datagram, the receiver marks its sequence number as delivered.
+The receiver skips these positions in sequence order, regardless of table arrival order.
+
 For a gap in a known sequence, it normally waits up to 88 ms.
 The sender marks a burst's first datagram only in a single-packet batch.
 If all tables are available, a marked datagram can skip up to four missing marked datagrams.
