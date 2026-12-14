@@ -4,7 +4,7 @@ use crate::{
     delivery::tag,
     net::Counters,
     policy::ScheduleState,
-    protocol::{Index, SessionId, MAX_GROUPS},
+    protocol::{Index, Schedule, SessionId, MAX_GROUPS},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -51,7 +51,7 @@ impl Index {
 
 struct Packet {
     at: Instant,
-    path: Option<usize>,
+    lane: u64,
     data: Box<[u8]>,
     race: bool,
 }
@@ -85,6 +85,8 @@ fn expire(history: &mut Recent, now: Instant) {
 #[derive(Default)]
 pub struct Order {
     generation: u64,
+    routes: Schedule,
+    retired: Vec<Packet>,
     // Retain a short history for copies that arrive after first delivery.
     quiet: Recent,
     delivered: Recent,
@@ -99,24 +101,22 @@ pub struct Order {
 impl Order {
     pub fn active(&self, schedule: &ScheduleState) -> bool {
         schedule.routes.len() > 1
-            || (self.generation != 0 && self.generation == schedule.generation)
+            || (self.generation != 0 && self.generation >= schedule.generation)
     }
 
-    fn start(&mut self, generation: u64) -> bool {
-        if self.generation == generation {
-            return true;
-        }
-        if generation < self.generation || !self.ready.is_empty() || !self.pending.is_empty() {
-            return false;
-        }
+    fn start(&mut self, generation: u64, routes: &Schedule) {
+        // Sequence numbers restart. Drain the old ordered packets first.
+        // Unmatched data can already belong to the incoming table.
+        self.retired
+            .extend(std::mem::take(&mut self.ready).into_values());
         self.generation = generation;
+        self.routes.clone_from(routes);
         self.next = 1;
         self.tags.clear();
         self.quiet.clear();
         self.delivered.clear();
         self.progress.fill(0);
         self.expected = vec![Expected::default(); 2 * LIMIT];
-        true
     }
 
     fn expected(&self, seq: u64) -> Option<Expected> {
@@ -128,7 +128,7 @@ impl Order {
         if let Some(slot) = self.expected(seq) {
             p.race = slot.race;
             let path = usize::from(slot.path);
-            if p.path == Some(path) {
+            if self.routes[path].1 == p.lane {
                 self.progress[path] = self.progress[path].max(seq);
             }
         }
@@ -136,13 +136,27 @@ impl Order {
     }
 
     pub fn index(&mut self, m: Index, sid: SessionId, schedule: &ScheduleState) {
-        if m.session != sid
-            || m.generation != schedule.generation
-            || schedule.routes.is_empty()
-            || (0..m.tags.len()).any(|i| m.path(i) >= schedule.routes.len())
-            || !self.start(m.generation)
-        {
+        self.index_for(m, sid, schedule.generation, &schedule.routes);
+    }
+
+    pub fn index_for(&mut self, m: Index, sid: SessionId, generation: u64, routes: &Schedule) {
+        // The sender can still use the previous schedule while Selected is
+        // in flight. Only an authenticated table can advance receive order.
+        if m.session != sid || m.generation < self.generation {
             return;
+        }
+        let paths = if m.generation == self.generation {
+            self.routes.len()
+        } else if m.generation == generation {
+            routes.len()
+        } else {
+            return;
+        };
+        if (0..m.tags.len()).any(|i| m.path(i) >= paths) {
+            return;
+        }
+        if m.generation != self.generation {
+            self.start(m.generation, routes);
         }
         for (i, &hash) in m.tags.iter().enumerate() {
             let seq = m.base + i as u64;
@@ -201,16 +215,17 @@ impl Order {
         let hash = key(&sid, &data);
         let p = Packet {
             at: now,
-            path: schedule.position(lane),
+            lane,
             data,
             race: false,
         };
-        if self.start(schedule.generation) {
-            if let Some(i) = self.tags.iter().position(|&(h, _)| h == hash) {
-                let (_, seq) = self.tags.remove(i).unwrap();
-                self.matched(seq, p);
-                return;
-            }
+        if self.generation == 0 {
+            self.start(schedule.generation, &schedule.routes);
+        }
+        if let Some(i) = self.tags.iter().position(|&(h, _)| h == hash) {
+            let (_, seq) = self.tags.remove(i).unwrap();
+            self.matched(seq, p);
+            return;
         }
         self.pending.push_back((hash, p));
     }
@@ -222,7 +237,8 @@ impl Order {
         stats: &mut Counters,
         mut send: impl FnMut(&[u8]) -> std::io::Result<usize>,
     ) {
-        let flush = self.generation != schedule.generation;
+        // A single path without repairs can stop sending tables altogether.
+        let flush = !self.active(schedule);
         expire(&mut self.delivered, now);
         let mut deliver = |packet: Packet| match send(&packet.data) {
             Ok(n) => {
@@ -235,6 +251,9 @@ impl Order {
                 false
             }
         };
+        for packet in self.retired.drain(..) {
+            deliver(packet);
+        }
         let table_wait = if self.pending.len() + self.ready.len() > 2 {
             LONG
         } else {
@@ -542,6 +561,45 @@ mod tests {
                 assert_eq!(drain(&mut o, &s, now + LONG), [1, 2, 3]);
             }
         }
+    }
+
+    #[test]
+    fn receive_order_follows_tables_across_a_schedule_change() {
+        let mut s = schedule();
+        let now = Instant::now();
+        let mut o = Order::default();
+        let mut first = Index::new(SID, 1, 1);
+        first.push(0, &[1]);
+        o.index(first, SID, &s);
+        o.receive(&s, SID, 12, Box::new([1]), now);
+        assert_eq!(drain(&mut o, &s, now), [1]);
+
+        // The landing switches first. The client still uses the old path map.
+        assert!(s.apply(4, &vec![(3, 10), (5, 12)], now));
+        let mut old = Index::new(SID, 1, 2);
+        for n in 2..=5 {
+            old.push(0, &[n]);
+        }
+        o.index(old, SID, &s);
+        o.receive(&s, SID, 10, Box::new([3]), now);
+        assert!(drain(&mut o, &s, now + SHORT).is_empty());
+        o.receive(&s, SID, 12, Box::new([2]), now + SHORT);
+        assert_eq!(drain(&mut o, &s, now + SHORT), [2, 3]);
+
+        // Data for the new table can precede it while an old gap is open.
+        o.receive(&s, SID, 12, Box::new([5]), now + SHORT);
+        o.receive(&s, SID, 10, Box::new([6]), now + SHORT);
+        let mut new = Index::new(SID, 4, 1);
+        new.push(0, &[6]);
+        new.push(1, &[7]);
+        o.index(new, SID, &s);
+        let mut replay = Index::new(SID, 1, 6);
+        replay.push(0, &[7]);
+        o.index(replay, SID, &s);
+        o.receive(&s, SID, 12, Box::new([7]), now + SHORT);
+        assert_eq!(drain(&mut o, &s, now + SHORT), [5, 6, 7]);
+        assert_eq!(o.progress[..2], [1, 2]);
+        assert!(drain(&mut o, &s, now + LONG).is_empty());
     }
 
     #[test]

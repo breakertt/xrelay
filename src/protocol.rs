@@ -246,7 +246,25 @@ mod tests {
         msg.schedule = (0..8).map(|g| (g, u64::MAX - u64::from(g))).collect();
         let wire = codec.seal(&msg, true, CONTROL_BUDGET).unwrap();
         assert_eq!(wire.len(), 1232);
-        assert_eq!(codec.open(&wire, true), Some(msg));
+        assert_eq!(codec.open(&wire, true), Some(msg.clone()));
+        let mut pong = msg;
+        pong.kind = Kind::Pong;
+        pong.retire = vec![u64::MAX; MAX_BINDINGS_PER_SESSION];
+        pong.delivery = Some(Report {
+            tags: vec![(u64::MAX, u16::MAX); 16],
+            result: Batch {
+                sent: 16,
+                missed: 16,
+                late_ms: u16::MAX,
+            },
+            repair: Some(RepairPath {
+                group: 7,
+                wait_ms: u16::MAX,
+                cost: u16::MAX,
+            }),
+        });
+        let wire = codec.seal(&pong, true, CONTROL_BUDGET).unwrap();
+        assert_eq!(codec.open(&wire, true), Some(pong));
     }
 
     #[test]

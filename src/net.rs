@@ -254,6 +254,7 @@ pub struct Counters {
     pub early_copies: u64,
     pub handoff_copies: u64,
     pub order_timeouts: u64,
+    pub pong_selections: u64,
     pub timing_samples: u64,
     pub errors: u64,
     pub queue_drops: u64,

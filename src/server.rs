@@ -321,6 +321,8 @@ impl Server {
         }
         let binding = session.bindings.get_mut(&m.lane).unwrap();
         let mut reply = Control::new(Kind::Pong, m.session, m.lane, m.seq);
+        reply.generation = session.schedule.generation;
+        reply.schedule.clone_from(&session.schedule.routes);
         reply.token = m.token;
         reply.retire = m.retire;
         reply.observed = (m.pong == 0).then(|| tuple.1.to_string());
@@ -490,6 +492,7 @@ pub fn run(config: ServerConfig, codec: Codec) -> Result<()> {
             net::health(serde_json::json!({"role":"server", "counters":s.stats,
                 "active_lanes":s.tuples.len(),
                 "sessions":s.sessions.values().map(|session| serde_json::json!({
+                    "generation":session.schedule.generation,
                     "selected_groups":session.schedule.routes.iter().map(|r| r.0).collect::<Vec<_>>(),
                     "outbound":session.schedule.health(Instant::now()),
                     "effective_mtu":session.schedule.routes.iter().map(|r| session.bindings.ceiling(r.1).unwrap_or(0)).min().unwrap_or(0)
@@ -829,6 +832,25 @@ mod tests {
         no_packet(&new);
         assert_eq!(server.binding(LANE).tuple, tuple(&old));
         assert_eq!(server.binding(LANE).expires, now + LEASE);
+    }
+
+    #[test]
+    fn pong_reports_the_applied_schedule_on_another_binding() {
+        let (mut server, _) = server();
+        let (first, other) = (peer(), peer());
+        let now = Instant::now();
+        let confirm = bind(&mut server, &first, LANE, now);
+        let mut probe = bind(&mut server, &other, LANE + 1, now);
+        let select = selection(&confirm, 3, 7, vec![LANE]);
+        let ack = server.exchange(&first, select, CONTROL_BUDGET, now);
+        assert_eq!(ack.kind, Kind::Selected);
+        probe.seq = 3;
+        probe.generation = 9;
+        probe.schedule = vec![(0, LANE + 1)];
+        let pong = server.exchange(&other, probe, CONTROL_BUDGET, now);
+        assert_eq!(pong.kind, Kind::Pong);
+        assert_eq!(pong.generation, ack.generation);
+        assert_eq!(pong.schedule, ack.schedule);
     }
 
     #[test]

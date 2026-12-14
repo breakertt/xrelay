@@ -131,6 +131,9 @@ A new lane must complete authentication and fresh qualification.
 The client keeps one unclaimed warm application session, within a total limit of 16 sessions.
 An application claims that session, and the client prepares a replacement.
 The client waits for a matching selection acknowledgement before its first business transmission.
+Each Pong includes the schedule that the landing currently uses. This adds no datagrams or wire bytes.
+If the selection acknowledgement is lost, a valid Pong on any lane in the session can confirm the proposal.
+The generation and the complete ordered list of groups and lanes must match the pending proposal.
 The client normally retries an unacknowledged selection after three seconds.
 
 Active sessions expand one socket per second, up to 24 steady lanes.
@@ -187,13 +190,21 @@ Each path can return feedback for all paths. A sample expires after three second
 The sender estimates the queue time from packet sizes and the arrival intervals of large datagrams.
 These intervals do not measure spare capacity on a shared link.
 The sender prefers fresh samples within each health class. Without fresh samples, it rotates across paths in the best available class.
-In the health file, `selected_groups` lists candidates. Each `outbound` entry shows the group, relative `delay_ms`, `penalty_ms` and original packet count.
+In the health file, `generation` identifies the active schedule and `selected_groups` lists candidates.
+The client counter `pong_selections` counts proposals that a Pong confirmed before the direct acknowledgement arrived.
+Each `outbound` entry shows the group, relative `delay_ms`, `penalty_ms` and original packet count.
 The count resets with the schedule. A negative delay means that the path beats the reference.
 
 An encrypted table carries up to 64 keyed fingerprints and the original path of each datagram.
 Each fingerprint uses four bytes. The table uses three bits per path selection before serialization.
 The sender transmits the table before the data on up to two paths in the batch.
 The receiver uses the fingerprints only for order. It checks the full datagram for duplicates.
+
+Each direction changes its receive order when the first valid table for a newer schedule arrives.
+Until then, the receiver can still use the previous table sequence and path list.
+The client can order replies for a pending proposal before the acknowledgement arrives. A table never authorizes transmission.
+At the change, the receiver forwards packets with known positions in the old sequence before packets in the new sequence.
+Data without a position can match the new table. A late table cannot restore an older sequence.
 
 The receiver waits up to 8 ms for a missing table, or 88 ms with more than two queued packets.
 After this timeout, it keeps up to 32 fingerprints of forwarded datagrams for one second.

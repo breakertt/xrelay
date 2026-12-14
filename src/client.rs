@@ -352,13 +352,10 @@ impl Lane {
         config: &ClientConfig,
         now: Instant,
         membership: &mut Membership,
-    ) -> crate::protocol::Batch {
-        let mut outcome = crate::protocol::Batch::default();
-        let Some(r) = &self.request else {
-            return outcome;
-        };
+    ) -> Option<crate::protocol::Batch> {
+        let r = self.request.as_ref()?;
         if m.seq != r.seq {
-            return outcome;
+            return None;
         }
         if m.kind == Kind::Challenge {
             self.challenge(m, config, now);
@@ -379,6 +376,7 @@ impl Lane {
             if size == CONTROL_BUDGET {
                 self.metrics.success(raw_rtt_ms);
             }
+            let mut outcome = crate::protocol::Batch::default();
             let report = m.delivery.as_ref().filter(|_| config.deduplicate);
             self.delivery.receipts.path = report
                 .and_then(|r| r.repair)
@@ -405,8 +403,9 @@ impl Lane {
             net::log(
                 serde_json::json!({"event":"probe","session":m.session,"lane":self.id,"size":size,"verified":self.mtu.verified,"rtt_ms":self.metrics.rtt_ms,"raw_rtt_ms":raw_rtt_ms,"loss":self.metrics.loss,"score":self.metrics.score(),"observed":self.observed,"delivery":self.counts,"data_loss":self.metrics.data_loss,"late_ms":self.metrics.late_ms}),
             );
+            return Some(outcome);
         }
-        outcome
+        None
     }
 }
 struct SelectionRequest {
@@ -461,18 +460,27 @@ impl Selection {
         if m.kind == Kind::Challenge {
             lane.challenge(m, config, now);
             p.request = None;
-        } else if m.kind == Kind::Selected
-            && m.token == lane.token
-            && m.generation == p.generation
-            && m.schedule == p.routes
-            && self.active.apply(m.generation, &m.schedule, now)
-        {
-            self.pending = None;
-            net::log(
-                serde_json::json!({"event":"selected","session":m.session,"generation":m.generation,
-                "groups":m.schedule,"lanes":m.schedule.iter().map(|r|r.1).collect::<Vec<_>>()}),
-            );
+        } else if m.kind == Kind::Selected && m.token == lane.token {
+            self.acknowledge(m, now);
         }
+        true
+    }
+
+    // A fresh Pong on any binding can confirm the same immutable proposal.
+    fn acknowledge(&mut self, m: &Control, now: Instant) -> bool {
+        let Some(p) = &self.pending else { return false };
+        if p.request.is_none()
+            || m.generation != p.generation
+            || m.schedule != p.routes
+            || !self.active.apply(m.generation, &m.schedule, now)
+        {
+            return false;
+        }
+        self.pending = None;
+        net::log(
+            serde_json::json!({"event":"selected","session":m.session,"generation":m.generation,
+            "groups":m.schedule,"lanes":m.schedule.iter().map(|r|r.1).collect::<Vec<_>>()}),
+        );
         true
     }
 
@@ -847,7 +855,13 @@ impl Session {
                     if !self.selection.response(lane, &m, config, now) {
                         let was_impaired = lane.metrics.impaired();
                         let previous = lane.mtu.verified;
-                        let up = lane.response(&m, len, config, now, &mut self.membership);
+                        let Some(up) = lane.response(&m, len, config, now, &mut self.membership)
+                        else {
+                            continue;
+                        };
+                        if self.selection.acknowledge(&m, now) {
+                            stats.pong_selections += 1;
+                        }
                         self.selection.active.feedback(lane.id, up, now);
                         refresh |= !was_impaired
                             && lane.metrics.impaired()
@@ -873,9 +887,17 @@ impl Session {
                     stats,
                 ),
                 Decoded::Index(m) => {
-                    self.hedge
-                        .order
-                        .index(m, self.membership.id, &self.selection.active)
+                    let order = &mut self.hedge.order;
+                    if let Some(p) = self
+                        .selection
+                        .pending
+                        .as_ref()
+                        .filter(|p| p.request.is_some() && p.generation == m.generation)
+                    {
+                        order.index_for(m, self.membership.id, p.generation, &p.routes);
+                    } else {
+                        order.index(m, self.membership.id, &self.selection.active);
+                    }
                 }
                 Decoded::Receipt(ack) => {
                     lane.delivery
@@ -1112,6 +1134,7 @@ pub fn run(mut config: ClientConfig, codec: Codec) -> Result<()> {
         if report.elapsed() >= Duration::from_secs(5) {
             net::health(serde_json::json!({"role":"client", "counters":stats,
                 "sessions":sessions.iter().map(|s| serde_json::json!({
+                    "generation":s.selection.active.generation,
                     "selected_groups":s.selection.active.routes.iter().map(|r| r.0).collect::<Vec<_>>(),
                     "outbound":s.selection.active.health(Instant::now()),
                     "delivery":s.lanes.iter().filter(|l|l.counts != [[0;2];2]).map(|l|serde_json::json!({
@@ -1395,6 +1418,105 @@ mod tests {
         assert_eq!(select.generation, 2);
         assert_eq!(select.schedule, vec![(0, new)]);
         select
+    }
+
+    #[test]
+    fn downlink_table_before_selected_does_not_authorize_uplink() {
+        let (config, codec, remote) = fixture();
+        let local = net::socket(config.listen).unwrap();
+        let app = net::socket(config.listen).unwrap();
+        let mut session = Session::new(&config, Some(app.local_addr().unwrap()));
+        let mut stats = Counters::default();
+        let now = Instant::now();
+        let mut select = pending_switch(&mut session, &config, &codec, &remote, now);
+        let peer = session.lanes[1].socket.local_addr().unwrap();
+        let mut table = crate::protocol::Index::new(session.membership.id, 2, 1);
+        for n in 1..=4 {
+            table.push(0, &[n]);
+        }
+        remote
+            .send_to(&codec.index(&table, true).unwrap(), peer)
+            .unwrap();
+        for n in [2, 1, 3] {
+            remote.send_to(&[n], peer).unwrap();
+        }
+        session
+            .poll_lanes(&config, &codec, &local, &mut stats, now)
+            .unwrap();
+        assert_eq!(session.selection.active.generation, 1);
+        assert!(session.selection.pending.is_some());
+        select.kind = Kind::Selected;
+        remote
+            .send_to(&codec.seal(&select, true, CONTROL_BUDGET).unwrap(), peer)
+            .unwrap();
+        remote.send_to(&[4], peer).unwrap();
+        session
+            .poll_lanes(&config, &codec, &local, &mut stats, now)
+            .unwrap();
+        assert_eq!(session.selection.active.generation, 2);
+        for n in 1..=4 {
+            let mut data = [0; 2];
+            assert_eq!(app.recv(&mut data).unwrap(), 1);
+            assert_eq!(data[0], n);
+        }
+        assert_eq!(stats.order_timeouts, 0);
+    }
+
+    #[test]
+    fn only_a_fresh_pong_with_the_applied_schedule_recovers_a_lost_ack() {
+        let (config, codec, remote) = fixture();
+        let local = net::socket(config.listen).unwrap();
+        let mut session = Session::new(&config, None);
+        let mut stats = Counters::default();
+        let now = Instant::now();
+        let select = pending_switch(&mut session, &config, &codec, &remote, now);
+        // The old lane can still reach the landing after the new lane loses Selected.
+        for attempt in 0..3 {
+            session.lanes[0].next = now;
+            session
+                .poll_lanes(&config, &codec, &local, &mut stats, now)
+                .unwrap();
+            let (mut pong, peer) = received(&remote, &codec);
+            assert_eq!(pong.kind, Kind::Probe);
+            pong.kind = Kind::Pong;
+            pong.generation = select.generation;
+            pong.schedule = select.schedule.clone();
+            let send = |reply: &Control, size| {
+                remote
+                    .send_to(&codec.seal(reply, true, size).unwrap(), peer)
+                    .unwrap();
+            };
+            if attempt == 0 {
+                pong.generation -= 1;
+            } else if attempt == 1 {
+                pong.schedule = session.selection.active.routes.clone();
+            } else {
+                let mut stale = pong.clone();
+                stale.seq -= 1;
+                send(&stale, pong.budget);
+                stale.seq = pong.seq;
+                stale.token[0] ^= 1;
+                send(&stale, pong.budget);
+                send(&pong, pong.budget - 1);
+                session
+                    .poll_lanes(&config, &codec, &local, &mut stats, now)
+                    .unwrap();
+                assert!(session.lanes[0].request.is_some());
+                assert_eq!(session.selection.active.generation, 1);
+            }
+            send(&pong, pong.budget);
+            session
+                .poll_lanes(&config, &codec, &local, &mut stats, now)
+                .unwrap();
+            assert_eq!(session.lanes[0].pong, pong.seq);
+            assert_eq!(
+                session.selection.active.generation,
+                if attempt == 2 { 2 } else { 1 }
+            );
+        }
+        assert_eq!(session.selection.active.routes, select.schedule);
+        assert!(session.selection.pending.is_none());
+        assert_eq!(stats.pong_selections, 1);
     }
 
     #[test]
