@@ -28,13 +28,14 @@ struct Request {
     size: usize,
 }
 
-/// Repeated large timeouts withdraw the claim. Smaller successes bound experiments.
+/// Alternate size probes with baseline probes to distinguish a lower MTU
+/// from loss that affects both sizes.
 struct PathMtu {
     verified: usize,
     upper: usize,
     failed: Option<usize>,
     large_next: bool,
-    large_misses: u8,
+    excess_misses: u8,
     recover_at: Instant,
 }
 impl PathMtu {
@@ -44,7 +45,7 @@ impl PathMtu {
             upper: MAX_PAYLOAD,
             failed: None,
             large_next: false,
-            large_misses: 0,
+            excess_misses: 0,
             recover_at: Instant::now(),
         }
     }
@@ -76,7 +77,7 @@ impl PathMtu {
             self.large_next = true;
         } else {
             self.large_next = false;
-            self.large_misses = 0;
+            self.excess_misses = 0;
         }
         self.verified = self.verified.max(size);
         if size > previous && self.verified >= self.upper {
@@ -85,11 +86,15 @@ impl PathMtu {
     }
     fn timeout(&mut self, size: usize) {
         self.large_next = false;
-        if size > self.verified {
+        if size == CONTROL_BUDGET {
+            self.excess_misses = self.excess_misses.saturating_sub(1);
+        } else if size > self.verified {
             self.failure(size);
-        } else {
-            self.large_misses = self.large_misses.saturating_add(1);
-            if self.large_misses >= 3 {
+        } else if size == self.verified {
+            // Each attempt requires a fresh baseline success. Five clean
+            // pairs tolerate a short burst without ignoring a size black hole.
+            self.excess_misses += 1;
+            if self.excess_misses >= 5 {
                 self.failure(size);
             }
         }
@@ -97,6 +102,7 @@ impl PathMtu {
     fn failure(&mut self, size: usize) {
         self.failed = Some(self.failed.map_or(size, |old| old.min(size)));
         if size <= self.verified {
+            self.excess_misses = 0;
             self.verified = if size <= CONTROL_BUDGET {
                 0
             } else {
@@ -265,8 +271,8 @@ impl Lane {
         if now.duration_since(r.sent) < timeout {
             return;
         }
+        self.mtu.timeout(r.size);
         if r.size > CONTROL_BUDGET {
-            self.mtu.timeout(r.size);
             net::log(
                 serde_json::json!({"event":"mtu_probe_timeout","lane":self.id,"size":r.size,"verified":self.mtu.verified}),
             );
@@ -277,6 +283,7 @@ impl Lane {
                 // Requalify sends from the baseline without extending either lease.
                 self.relay.refresh(now);
                 self.metrics.samples = 0;
+                self.mtu.excess_misses = 0;
                 self.mtu.verified = self.mtu.verified.min(CONTROL_BUDGET);
             }
         }
@@ -1912,27 +1919,57 @@ mod tests {
     }
 
     #[test]
-    fn three_large_timeouts_with_small_success_withdraw_and_large_success_resets() {
+    fn large_timeouts_bound_experiments_without_withdrawing_a_verified_ceiling() {
+        let now = Instant::now();
+        let mut mtu = PathMtu::new();
+        mtu.success(1316, now);
+        mtu.timeout(1358);
+        assert_eq!(mtu.verified, 1316);
+        assert_eq!(mtu.failed, Some(1358));
+        assert_eq!(mtu.size(1400, now), 1232);
+        mtu.success(1232, now);
+        assert_eq!(mtu.upper, 1357);
+        assert_eq!(mtu.size(1400, now), 1337);
+        assert_eq!(mtu.failed, None);
+    }
+
+    #[test]
+    fn loss_at_both_sizes_does_not_withdraw_the_verified_ceiling() {
         let now = Instant::now();
         let mut mtu = PathMtu::new();
         mtu.success(1400, now);
-        for _ in 0..2 {
+        for _ in 0..3 {
             mtu.timeout(1400);
+            assert_eq!(mtu.verified, 1400);
+            mtu.success(1232, now);
+            assert_eq!(mtu.size(1400, now), 1400);
+        }
+        for _ in 0..8 {
+            mtu.timeout(1400);
+            mtu.timeout(1232);
             mtu.success(1232, now);
             assert_eq!(mtu.verified, 1400);
         }
-        mtu.success(1400, now);
-        assert_eq!(mtu.large_misses, 0);
+    }
+
+    #[test]
+    fn a_large_pong_clears_evidence_of_a_size_black_hole() {
+        let now = Instant::now();
+        let mut mtu = PathMtu::new();
         for _ in 0..2 {
-            mtu.timeout(1400);
-            mtu.success(1232, now);
-            assert_eq!(mtu.verified, 1400);
+            mtu.success(1400, now);
+            for _ in 0..4 {
+                mtu.success(1232, now);
+                mtu.timeout(1400);
+                assert_eq!(mtu.verified, 1400);
+            }
         }
+        mtu.success(1232, now);
         mtu.timeout(1400);
         assert_eq!(mtu.verified, 1232);
         mtu.success(1232, now);
         assert_eq!(mtu.upper, 1399);
-        assert_eq!(mtu.large_misses, 3);
+        assert_eq!(mtu.size(1400, now), 1316);
     }
 
     #[test]

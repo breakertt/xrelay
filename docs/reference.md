@@ -335,8 +335,10 @@ Each new binding first qualifies a 1232-byte round-trip baseline. Separate size 
 The baseline probes measure lane health. A failed upward experiment preserves smaller qualified datagrams and does not restart relay authentication.
 A timeout alone does not prove an MTU fault. A subsequent smaller successful probe bounds the next size experiment.
 An `EMSGSIZE` error withdraws the affected larger qualification immediately.
-One lost large Pong preserves the previous ceiling. Three failed monitors withdraw it, with successful baseline probes between attempts.
-A successful large probe clears that separate failure count.
+Each timeout at the verified ceiling above 1232 bytes adds one to a counter.
+Each baseline timeout subtracts one, down to zero. A successful large probe clears the counter.
+At five, the client lowers the ceiling to 1232 bytes and resumes the size search.
+Three consecutive baseline timeouts also require the client to qualify the lane again.
 Recovery probes can increase the ceiling again. Idle lanes probe less often, so recovery can take longer.
 
 A Pong has exactly the request length. The next authenticated control reports the qualified ceiling and the last received Pong sequence.
